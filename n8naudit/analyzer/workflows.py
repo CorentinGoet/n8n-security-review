@@ -13,9 +13,8 @@ vulnerable fixture:
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
-from typing import Any
 
+from ..common import days_since
 from .patterns import credential_documentation, expr_on_input, scan_secret, walk, SECRET_PATTERNS
 
 UNTRUSTED_TRIGGERS = {
@@ -45,23 +44,15 @@ BENIGN = {
     "n8n-nodes-base.wait", "n8n-nodes-base.executeWorkflowTrigger",
 }
 CODE_BODY_KEYS = {"jsCode", "pythonCode", "functionCode"}
+FAMILY = {**dict.fromkeys(CODE_NODES, "code"), **dict.fromkeys(DB_NODES, "db"), **dict.fromkeys(CMD_NODES, "cmd"),
+          **dict.fromkeys(FS_NODES, "fs"), **dict.fromkeys(AGENT_NODES, "agent"),
+          "n8n-nodes-base.httpRequest": "http", "n8n-nodes-base.stickyNote": "sticky"}
 FAMILY_PROMPT = {"code": "code_review", "db": "sql_review", "cmd": "command_review", "fs": "filesystem_review",
                  "http": "http_review", "agent": "agent_review", "sticky": "secret_detection"}
 
 
 def _is_trigger(t: str) -> bool:
     return bool(re.search(r"trigger$", t or "", re.I)) or t == "n8n-nodes-base.webhook"
-
-
-def _family(t: str) -> str:
-    if t in CODE_NODES: return "code"
-    if t in DB_NODES: return "db"
-    if t in CMD_NODES: return "cmd"
-    if t in FS_NODES: return "fs"
-    if t == "n8n-nodes-base.httpRequest": return "http"
-    if t in AGENT_NODES: return "agent"
-    if t == "n8n-nodes-base.stickyNote": return "sticky"
-    return "other"
 
 
 # --------------------------------------------------------------------------- graph
@@ -116,7 +107,7 @@ def build_graphs(workflows: list[dict]) -> list[dict]:
             "taint_origin": origin.get(n.get("name"), []), "taint_depth": depth.get(n.get("name")),
             "is_trigger": _is_trigger(n.get("type")), "is_benign": n.get("type") in BENIGN,
             "is_first_party": bool(re.match(r"^(n8n-nodes-base\.|@n8n/)", n.get("type") or "")),
-            "family": _family(n.get("type") or ""),
+            "family": FAMILY.get(n.get("type"), "other"),
             "agent_tools": [{"name": t, "type": (by_name.get(t) or {}).get("type")} for t in tools.get(n.get("name"), [])],
         } for n in nodes]
         out.append({**{k: w.get(k) for k in ("id", "name", "active", "project_name", "project_type",
@@ -153,9 +144,7 @@ def evaluate(graphs: list[dict], catalog: dict, policy: dict, platform_facts: di
                                               "threshold_pct": T("workflow_error_rate_pct")})
         if w.get("active") and coverage.get("exec_stats") != "none":
             last = st.get("last_run_at")
-            days = None
-            if last:
-                days = (datetime.now(timezone.utc) - datetime.fromisoformat(str(last).replace("Z", "+00:00"))).days
+            days = days_since(last)
             if days is None or days > T("workflow_abandonment_days"):
                 raise_(w, None, "WF-HEALTH-002", {"last_run_at": last, "days_since_last_run": days,
                                                   "threshold_days": T("workflow_abandonment_days")})
@@ -296,29 +285,28 @@ def effective_severity(control: dict, ev: dict, ladder: list, platform_facts: di
     return ladder[max(0, min(len(ladder) - 1, i))]
 
 
+def make_finding(c: dict, instance_id: str, wf_id, wf_name, node_id, node_name, node_type, sev: str, **rest) -> dict:
+    return {"finding_id": "|".join([instance_id, "workflow", str(wf_id), str(node_id), c["rule_id"]]),
+            "rule_id": c["rule_id"], "title": c["title"], "category": c["category"],
+            "severity_base": c["severity"], "severity": sev, "severity_escalated": sev != c["severity"],
+            "warning_only": bool(c.get("warning_only")), "scope_type": "workflow", "scope_id": wf_id,
+            "scope_name": wf_name, "node_id": node_id, "node_name": node_name, "node_type": node_type,
+            "detection": c["detection"], "impact": c["impact"], "remediation": c["remediation"],
+            "doc_url": c["doc_url"], "owasp": c.get("owasp"), **rest}
+
+
 def to_findings(raw: list, catalog: dict, policy: dict, platform_facts: dict, users: dict, instance_id: str) -> list:
     by_id = {c["rule_id"]: c for c in catalog["controls"]}
     ladder = policy["severity"]["ladder"]
-    seen, out = set(), []
+    out: dict[str, dict] = {}
     for r in raw:
-        c, w, n = by_id[r["rule_id"]], r["workflow"], r["node"]
-        fid = "|".join([instance_id, "workflow", str(w["id"]), str(n["id"]) if n else "", r["rule_id"]])
-        if fid in seen:          # one finding per control per node, however many paths matched
-            continue
-        seen.add(fid)
-        sev = effective_severity(c, r["evidence"], ladder, platform_facts)
-        owner = users.get(w.get("owner_user_id")) or {}
-        out.append({
-            "finding_id": fid, "rule_id": r["rule_id"], "title": c["title"], "category": c["category"],
-            "severity_base": c["severity"], "severity": sev, "severity_escalated": sev != c["severity"],
-            "warning_only": bool(c.get("warning_only")), "scope_type": "workflow", "scope_id": w["id"],
-            "scope_name": w["name"], "node_id": n["id"] if n else "", "node_name": n["name"] if n else None,
-            "node_type": n["type"] if n else None, "detection": c["detection"], "confidence": r["confidence"],
-            "tainted": r["evidence"].get("tainted"), "evidence": r["evidence"], "impact": c["impact"],
-            "remediation": c["remediation"], "doc_url": c["doc_url"], "owasp": c.get("owasp"),
-            "owner_email": owner.get("email"), "project_name": w.get("project_name"),
-        })
-    return out
+        c, w, n, ev = by_id[r["rule_id"]], r["workflow"], r["node"] or {}, r["evidence"]
+        f = make_finding(c, instance_id, w["id"], w["name"], n.get("id", ""), n.get("name"), n.get("type"),
+                         effective_severity(c, ev, ladder, platform_facts), confidence=r["confidence"],
+                         tainted=ev.get("tainted"), evidence=ev, project_name=w.get("project_name"),
+                         owner_email=(users.get(w.get("owner_user_id")) or {}).get("email"))
+        out.setdefault(f["finding_id"], f)  # one finding per control per node, however many paths matched
+    return list(out.values())
 
 
 def control_results(graphs: list, findings: list, catalog: dict, ai_enabled: bool, ai_failed_nodes: dict) -> list:

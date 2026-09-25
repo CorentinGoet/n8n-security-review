@@ -42,8 +42,6 @@ def score_scope(results: list[dict], open_findings: list[dict], policy: dict, ca
     W = policy["severity"]["weights"]
     ladder = policy["severity"]["ladder"]
     mul = policy["scoring"].get("category_multipliers") or {}
-    bands = policy["scoring"]["bands"]
-    caps = policy["scoring"].get("caps") or {"enabled": False}
 
     # Index by scope AND rule: matching on rule alone lets one workflow's finding mark the same
     # control as failing in every other workflow (a bug found when testing the workflow version).
@@ -73,16 +71,23 @@ def score_scope(results: list[dict], open_findings: list[dict], policy: dict, ca
             num += w
             sl["pass"] += 1
     score = round(100 * num / den, 1) if den else None
+    return {"score": score, **_band(score, open_findings, policy), **sl}
+
+
+def _band(score: float | None, open_findings: list[dict], policy: dict, suffix: str = "", caps_on: bool = True) -> dict:
+    """Band for a score, held down to the cap band while a capping severity is open."""
+    bands = policy["scoring"]["bands"]
+    caps = policy["scoring"].get("caps") or {}
     band = next((b for b in bands if score is not None and score >= b["min"]), None)
     cap_reason = None
-    if score is not None and caps.get("enabled"):
+    if score is not None and caps_on and caps.get("enabled"):
         for sev, cap_id in (caps.get("by_open_severity") or {}).items():
             n = sum(1 for f in open_findings if f["severity"] == sev)
             cap = next((b for b in bands if b["id"] == cap_id), None)
             if n and cap and band and band["min"] > cap["min"]:
-                band, cap_reason = cap, f"{n} open {sev} finding{'s' if n > 1 else ''}"
-    return {"score": score, "band": band["id"] if band else None,
-            "band_label": band["label"] if band else "Not scored", "cap_reason": cap_reason, **sl}
+                band, cap_reason = cap, f"{n} open {sev} finding{'s' if n > 1 else ''}{suffix}"
+    return {"band": band["id"] if band else None, "band_label": band["label"] if band else "Not scored",
+            "cap_reason": cap_reason}
 
 
 def score(platform_results: list, workflow_results: list, findings: list, graphs: list,
@@ -101,18 +106,8 @@ def score(platform_results: list, workflow_results: list, findings: list, graphs
         g = round(platform["score"] * comp["platform"] + workflows["score"] * comp["workflows"], 1)
     else:
         g = platform["score"] if platform["score"] is not None else workflows["score"]
-    bands = policy["scoring"]["bands"]
-    band = next((b for b in bands if g is not None and g >= b["min"]), None)
-    cap_reason = None
-    caps = policy["scoring"].get("caps") or {}
-    if g is not None and caps.get("enabled") and caps.get("global_inherits_from_child_scopes", True):
-        for sev, cap_id in (caps.get("by_open_severity") or {}).items():
-            n = sum(1 for f in scoring if f["severity"] == sev)
-            cap = next((b for b in bands if b["id"] == cap_id), None)
-            if n and cap and band and band["min"] > cap["min"]:
-                band, cap_reason = cap, f"{n} open {sev} finding{'s' if n > 1 else ''} on the instance"
-    glob = {"score": g, "band": band["id"] if band else None, "band_label": band["label"] if band else "Not scored",
-            "cap_reason": cap_reason, "composition": comp,
+    inherit = (policy["scoring"].get("caps") or {}).get("global_inherits_from_child_scopes", True)
+    glob = {"score": g, **_band(g, scoring, policy, " on the instance", inherit), "composition": comp,
             "pass": platform["pass"] + workflows["pass"], "fail": platform["fail"] + workflows["fail"],
             "not_assessed": platform["not_assessed"] + workflows["not_assessed"]}
 

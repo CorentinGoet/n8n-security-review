@@ -11,17 +11,18 @@ resolves to `not_assessed` — a control with no input is never a pass.
 """
 from __future__ import annotations
 
+import math
+import os
 import re
-import time
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 import requests
 
-from ..common import log, now_iso
+from ..common import days_since, log, now_iso, parse_ts
 
-SEMVER = re.compile(r"\b(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?\b")
+SEMVER = re.compile(r"(?<![\d.])(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?\b")  # also "v1.2.3", "n8n@1.2.3"
 FLOATING_TAGS = re.compile(r"^(latest|stable|next|beta|dev|main|master|nightly)$", re.I)
 ERROR_STATES = {"error", "crashed", "failed"}
 LICENCE_HINT = re.compile(r"licen[cs]e|feature.*not.*(enabled|available)|upgrade", re.I)
@@ -35,34 +36,9 @@ def _semver(value: Any) -> str | None:
     return m.group(0) if m else None
 
 
-def _cmp(a: str, b: str) -> int:
-    pa = [int(x) for x in str(a).lstrip("v").split("-")[0].split(".")[:3]]
-    pb = [int(x) for x in str(b).lstrip("v").split("-")[0].split(".")[:3]]
-    return (pa > pb) - (pa < pb)
-
-
-def _parse_ts(value: Any) -> datetime | None:
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-
-
-def _days_since(value: Any) -> int | None:
-    ts = _parse_ts(value)
-    return None if ts is None else (datetime.now(timezone.utc) - ts).days
-
-
-def is_adm_account(email: str | None) -> bool:
-    """Client convention: uppercase ADM anywhere in the username, or an email local part
-    starting with adm-. n8n has no username field, so the local part stands in for it.
-    The analyzer re-derives it when --adm-pattern gives a client-specific convention."""
-    if not email:
-        return False
-    local = str(email).split("@")[0]
-    return bool(re.search(r"ADM", local)) or bool(re.match(r"adm-", local, re.I))
+def _vkey(v: str) -> list[int]:
+    """Sort key for a semantic version; pre-release suffixes are ignored."""
+    return [int(x) if x.isdigit() else 0 for x in str(v).lstrip("v").split("-")[0].split(".")[:3]]
 
 
 # --------------------------------------------------------------------------- API client
@@ -106,7 +82,6 @@ class N8nApi:
             if not cursor:
                 break
             if stop and stop(data):
-                truncated = False
                 break
             if pages >= max_pages:
                 truncated = True
@@ -149,7 +124,7 @@ def collect_inventory(api: N8nApi, window_days: int = 7, abandon_days: int = 90,
     horizon = datetime.now(timezone.utc).timestamp() - max(window_days, abandon_days) * 86400
 
     def older_than_horizon(page: list) -> bool:
-        stamps = [_parse_ts(e.get("startedAt")) for e in page]
+        stamps = [parse_ts(e.get("startedAt")) for e in page]
         stamps = [s.timestamp() for s in stamps if s]
         return bool(stamps) and min(stamps) < horizon
 
@@ -171,17 +146,11 @@ def collect_inventory(api: N8nApi, window_days: int = 7, abandon_days: int = 90,
     users = [{
         "id": str(u.get("id")),
         "email": u.get("email"),
-        "first_name": u.get("firstName"),
-        "last_name": u.get("lastName"),
         "role": u.get("role") or (u.get("globalRole") or {}).get("name"),
         "disabled": u.get("disabled") is True,
         "mfa_enabled": u.get("mfaEnabled") if isinstance(u.get("mfaEnabled"), bool) else None,
-        "has_password": None,       # not exposed by the public API
-        "has_sso_identity": None,   # not exposed by the public API
         "is_pending": u.get("isPending") is True,
         "created_at": u.get("createdAt"),
-        "last_active_at": None,     # not exposed by the public API
-        "is_adm_account": is_adm_account(u.get("email")),
     } for u in U["rows"]]
 
     # ---- projects
@@ -206,7 +175,7 @@ def collect_inventory(api: N8nApi, window_days: int = 7, abandon_days: int = 90,
     agg: dict[str, dict] = {}
     for e in E["rows"]:
         wid = str(e.get("workflowId"))
-        ts = _parse_ts(e.get("startedAt"))
+        ts = parse_ts(e.get("startedAt"))
         a = agg.setdefault(wid, {"last": None, "total": 0, "err": 0})
         if ts:
             t = ts.timestamp()
@@ -278,30 +247,22 @@ def collect_inventory(api: N8nApi, window_days: int = 7, abandon_days: int = 90,
         "exec_stats": "none" if not E["ok"] else ("partial" if E["truncated"] else "full"),
         "variables": "full" if V["ok"] else "none",
         "community_packages": "full" if K["ok"] else "none",
-        # structural gaps in the public API, not transient failures
-        "settings": "none", "api_keys": "none", "user_last_active": "none",
-        "user_local_password": "none", "sso_identities": "none",
     }
     failed = [{"endpoint": name, "status": r["status"], "reason": (r["error"] or "")[:200]}
               for name, r in (("projects", P), ("credentials", C), ("executions", E),
                               ("variables", V), ("community-packages", K)) if not r["ok"]]
-    owner = next((u for u in users if u["role"] == "global:owner"), None)
-    if not owner:
+    if not any(u["role"] == "global:owner" for u in users):
         log.warning("n8n: no account holds global:owner — platform findings will have no owner")
 
     return {
         "meta": {"collected_at": now_iso(), "source": api.base, "mode": "api",
-                 "failed_endpoints": failed, "edition": edition, "edition_source": edition_source,
-                 "executions_seen": len(E["rows"]),
-                 "platform_owner": {"id": owner["id"], "email": owner["email"]} if owner else None},
+                 "failed_endpoints": failed, "edition": edition, "edition_source": edition_source},
         "users": users, "projects": projects, "workflows": workflows, "credentials": credentials,
-        "api_keys": [],
         "variables": [{"id": str(v.get("id")), "key": v.get("key"), "value": v.get("value"),
                        "type": v.get("type")} for v in V["rows"]],
         "community_packages": [{"package_name": p.get("packageName") or p.get("name"),
                                 "installed_version": p.get("installedVersion") or p.get("version")}
                                for p in K["rows"]],
-        "settings": {},
         "coverage": coverage,
     }
 
@@ -348,43 +309,17 @@ def resolve_version(audit_report: Any, image: str | None = None, override: str |
     if not installed and image_tag and _semver(image_tag):
         installed, source = _semver(image_tag), "container_image_tag"
 
-    latest = max(next_names, key=lambda v: [int(x) for x in v.split("-")[0].split(".")]) if next_names else None
-    if not latest and installed:
-        latest = installed if outdated is None else latest
-    security_versions = [{
-        "name": _semver(x.get("name") or x.get("version")),
-        "created_at": x.get("createdAt") or x.get("created_at"),
-        "has_security_issue": bool(x.get("hasSecurityIssue")),
-        "has_security_fix": bool(x.get("hasSecurityFix")),
-        "fix_version": _semver(x.get("securityIssueFixVersion")),
-    } for x in nxt if isinstance(x, dict) and (x.get("hasSecurityIssue") or x.get("hasSecurityFix")
-                                               or x.get("securityIssueFixVersion"))]
-    latest_entry = next((x for x in nxt if isinstance(x, dict)
-                         and _semver(x.get("name") or x.get("version")) == latest), None)
-    mismatch = None
-    if image_tag and installed and _semver(image_tag) and _semver(image_tag) != installed \
-            and source not in ("container_image_tag",):
-        mismatch = {"image": _semver(image_tag), "reported": installed}
-
+    latest = max(next_names, key=_vkey) if next_names else (installed if outdated is None else None)
     return {
-        "installed": installed, "source": source, "latest": latest,
-        "versions_behind": len([v for v in next_names if installed and _cmp(v, installed) > 0]),
-        "audit_section_found": outdated is not None,
-        "latest_release_date_from_audit": (latest_entry or {}).get("createdAt"),
-        "security_versions": security_versions,
-        "container_image": image, "image_tag": image_tag,
-        "image_digest_pinned": bool(image and "@sha256:" in image),
-        "image_tag_floating": bool(image_tag and FLOATING_TAGS.match(image_tag)),
+        "installed": installed, "source": source, "latest": latest, "container_image": image,
         "image_pinned": bool(image and ("@sha256:" in image or (image_tag and _semver(image_tag)
                                                                and not FLOATING_TAGS.match(image_tag)))),
-        "version_mismatch": mismatch,
     }
 
 
 def cvss3(vector: str) -> float | None:
     """CVSS v3.x base score from the vector string. Matches the reference implementation
     across all 2,592 base-metric combinations (verified when the workflow version was built)."""
-    import math
     try:
         p = dict(part.split(":") for part in str(vector).split("/")[1:])
         scope_changed = p["S"] == "C"
@@ -407,8 +342,8 @@ def cvss3(vector: str) -> float | None:
 
 
 # Overridable for air-gapped environments (an internal mirror) and for tests.
-GITHUB_API = __import__("os").environ.get("N8N_AUDIT_GITHUB_API", "https://api.github.com")
-OSV_API = __import__("os").environ.get("N8N_AUDIT_OSV_API", "https://api.osv.dev")
+GITHUB_API = os.environ.get("N8N_AUDIT_GITHUB_API", "https://api.github.com")
+OSV_API = os.environ.get("N8N_AUDIT_OSV_API", "https://api.osv.dev")
 
 SEV_WORD = {"CRITICAL": 9.5, "HIGH": 8.0, "MODERATE": 5.5, "MEDIUM": 5.5, "LOW": 2.5}
 
@@ -424,22 +359,15 @@ def collect_version(sess: requests.Session, api: N8nApi, image: str | None = Non
         log.warning("n8n: installed version could not be determined; version controls will be "
                     "not_assessed. Pass --n8n-version (from the editor's About dialog) to fix this.")
 
-    gh = {"Accept": "application/vnd.github+json"}
     t = getattr(sess, "request_timeout", 30)
-
-    def release_date(ver: str | None) -> str | None:
-        if not ver:
-            return None
+    installed_date = None
+    if v["installed"]:
         try:
-            r = sess.get(f"{GITHUB_API}/repos/n8n-io/n8n/releases/tags/n8n@{ver}",
-                         headers=gh, timeout=t)
-            return r.json().get("published_at") if r.ok else None
+            r = sess.get(f"{GITHUB_API}/repos/n8n-io/n8n/releases/tags/n8n@{v['installed']}",
+                         headers={"Accept": "application/vnd.github+json"}, timeout=t)
+            installed_date = r.json().get("published_at") if r.ok else None
         except requests.RequestException:
-            return None
-
-    installed_date = release_date(v["installed"])
-    latest_date = v["latest_release_date_from_audit"] or (
-        release_date(v["latest"]) if v["latest"] and v["latest"] != v["installed"] else installed_date)
+            pass
 
     osv_ok, vulns = False, []
     if v["installed"]:
@@ -464,58 +392,40 @@ def collect_version(sess: requests.Session, api: N8nApi, image: str | None = Non
         if score is None and word and word.upper() in SEV_WORD:
             score = SEV_WORD[word.upper()]
         fixed = sorted({e["fixed"] for a in x.get("affected") or [] for rg in a.get("ranges") or []
-                        for e in rg.get("events") or [] if e.get("fixed")},
-                       key=lambda s: [int(p) if p.isdigit() else 0 for p in s.split("-")[0].split(".")])
-        band = ("unknown" if score is None else "critical" if score >= 9 else "high" if score >= 7
-                else "medium" if score >= 4 else "low")
+                        for e in rg.get("events") or [] if e.get("fixed")}, key=_vkey)
         advisories.append({"id": x.get("id"), "aliases": x.get("aliases") or [],
                            "cve": [a for a in x.get("aliases") or [] if a.startswith("CVE-")],
                            "summary": x.get("summary"), "published": x.get("published"),
-                           "cvss_score": score, "cvss_vector": vector, "cvss_band": band,
+                           "cvss_score": score, "cvss_vector": vector, "cvss_band": _band(score),
                            "fixed_versions": fixed})
     advisories.sort(key=lambda a: -(a["cvss_score"] or -1))
     scores = [a["cvss_score"] for a in advisories if a["cvss_score"] is not None]
     max_cvss = max(scores) if scores else None
-    min_safe = None
-    for a in advisories:
-        for f in a["fixed_versions"]:
-            if _semver(f) and (min_safe is None or _cmp(f, min_safe) > 0):
-                min_safe = f
+    fixes = [f for a in advisories for f in a["fixed_versions"] if _semver(f)]
 
     return {
-        "meta": {"collected_at": now_iso(), "resolution_strategy": v["source"],
-                 "sources": {"versions": "n8n /audit", "release_dates": "api.github.com",
-                             "advisories": "api.osv.dev"}},
+        "meta": {"collected_at": now_iso()},
         "version": {
             "installed": v["installed"], "installed_source": v["source"],
-            "installed_release_date": installed_date,
-            "age_days": _days_since(installed_date),
-            "latest": v["latest"], "latest_release_date": latest_date,
-            "versions_behind": v["versions_behind"],
-            "is_latest": (v["installed"] and v["latest"] and _cmp(v["installed"], v["latest"]) >= 0) or False,
-            "container_image": v["container_image"], "image_pinned": v["image_pinned"],
-            "image_digest_pinned": v["image_digest_pinned"], "image_tag_floating": v["image_tag_floating"],
-            "version_mismatch": v["version_mismatch"],
+            "installed_release_date": installed_date, "age_days": days_since(installed_date),
+            "latest": v["latest"], "container_image": v["container_image"], "image_pinned": v["image_pinned"],
         },
         "advisories": advisories,
         "advisory_summary": {
             "count": len(advisories), "max_cvss": max_cvss,
-            "max_band": None if max_cvss is None else ("critical" if max_cvss >= 9 else "high" if max_cvss >= 7
-                                                     else "medium" if max_cvss >= 4 else "low"),
+            "max_band": None if max_cvss is None else _band(max_cvss),
             "ids": [a["id"] for a in advisories], "cves": [c for a in advisories for c in a["cve"]],
-            "min_safe_version": min_safe,
+            "min_safe_version": max(fixes, key=_vkey) if fixes else None,
         },
-        "n8n_security_versions": v["security_versions"],
         "audit_report": audit.get("report"),
-        "coverage": {
-            "installed_version": "full" if v["installed"] else "none",
-            "installed_release_date": "full" if installed_date else "none",
-            "latest_version": "full" if v["latest"] else "none",
-            # zero advisories and "we could not ask" must never look the same
-            "advisories": "full" if osv_ok else "none",
-            "n8n_audit": "full" if audit["ok"] else "none",
-        },
+        # zero advisories and "we could not ask" must never look the same
+        "coverage": {"advisories": "full" if osv_ok else "none"},
     }
+
+
+def _band(score: float | None) -> str:
+    return ("unknown" if score is None else "critical" if score >= 9 else "high" if score >= 7
+            else "medium" if score >= 4 else "low")
 
 
 # --------------------------------------------------------------------------- probes

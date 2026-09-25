@@ -17,13 +17,13 @@ from __future__ import annotations
 
 import base64
 import html
-import json
 import re
 from pathlib import Path
 from typing import Any
 
+from ..analyzer.scoring import SEV_ORDER
+
 ASSETS = Path(__file__).parent / "assets"
-SEV_ORDER = ["critical", "high", "medium", "low"]
 SEV = {  # tint background, text (all >= 6:1 on their tint), accent dot
     "critical": ("#FFE4E9", "#B0001F", "#FF2A49"),
     "high":     ("#FFEADB", "#9A3A00", "#E8622A"),

@@ -54,7 +54,7 @@ def do_collect(a: argparse.Namespace, out: Path) -> None:
         log.warning("platform: no Azure access, az export or env file given — environment-dependent "
                     "controls will be not_assessed")
         plat = az.empty()
-    write_json(col / "platform.json", plat, private=True)
+    write_json(col / "platform.json", plat)
 
     key = os.environ.get("N8N_API_KEY") or getpass.getpass("n8n API key: ")
     if not key:
@@ -65,20 +65,20 @@ def do_collect(a: argparse.Namespace, out: Path) -> None:
     inv = nc.collect_inventory(api, window_days=int(th["workflow_health_window_days"]["value"]),
                                abandon_days=int(th["workflow_abandonment_days"]["value"]),
                                max_exec_pages=a.max_execution_pages)
-    write_json(col / "n8n.json", inv, private=True)
+    write_json(col / "n8n.json", inv)
     ver = nc.collect_version(sess, api, image=az.container_image(plat), override=a.n8n_version,
                              abandon_days=int(th["workflow_abandonment_days"]["value"]))
-    write_json(col / "version.json", ver, private=True)
+    write_json(col / "version.json", ver)
     if a.no_probes:
         probes = {}
         log.info("probes: skipped (--no-probes)")
     else:
         log.info("probes: unauthenticated checks from this workstation")
         probes = nc.probe(sess, a.url)
-    write_json(col / "probes.json", probes, private=True)
+    write_json(col / "probes.json", probes)
     write_json(col / "meta.json", {"tool_version": __version__, "collected_at": inv["meta"]["collected_at"],
                                    "client": a.client, "instance_id": a.instance_id, "url": a.url,
-                                   "vantage": a.vantage}, private=True)
+                                   "vantage": a.vantage})
     log.info("collection complete: %d workflows, %d users, %d credentials",
              len(inv["workflows"]), len(inv["users"]), len(inv["credentials"]))
 
@@ -102,7 +102,7 @@ def do_analyze(a: argparse.Namespace, out: Path) -> dict:
                      edition=None if a.edition == "auto" else a.edition,
                      vantage=a.vantage or meta.get("vantage") or "unspecified",
                      exceptions=load_json(a.exceptions) if a.exceptions else [], adm_pattern=a.adm_pattern)
-    write_json(out / "results.json", result, private=True)
+    write_json(out / "results.json", result)
     return result
 
 
@@ -177,17 +177,18 @@ def parser() -> argparse.ArgumentParser:
         sp.add_argument("--exceptions", help="JSON list of accepted risks")
         sp.add_argument("--adm-pattern", help="regex on the email local part identifying dedicated admin "
                                               "accounts (default: uppercase ADM anywhere, or an adm- prefix)")
-        if not any(a.dest == "vantage" for a in sp._actions):
-            sp.add_argument("--vantage", choices=["internet", "internal", "unspecified"])
 
     sp = sub.add_parser("run", help="collect, analyze and report");     common(sp); collect_args(sp); analyze_args(sp)
     sp = sub.add_parser("collect", help="collect only");                common(sp); collect_args(sp)
     sp = sub.add_parser("analyze", help="analyze an existing collection"); common(sp); analyze_args(sp)
+    sp.add_argument("--vantage", choices=["internet", "internal", "unspecified"])
     sp = sub.add_parser("report", help="render the report");            common(sp)
     return p
 
 
 def main(argv=None) -> int:
+    for stream in (sys.stdout, sys.stderr):  # a cp1252 console cannot print the summary's box and dash characters
+        stream.reconfigure(errors="replace")
     a = parser().parse_args(argv)
     if a.dir:
         out = Path(a.dir)

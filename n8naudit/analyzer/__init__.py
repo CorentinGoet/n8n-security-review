@@ -5,6 +5,7 @@ renders. Findings evidence is redacted here, so no secret read from the instance
 reaches the report, the spreadsheet or the AI service."""
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from ..common import log, now_iso
@@ -14,6 +15,9 @@ from . import scoring
 from . import workflows as wf
 from .redact import Redactor
 
+ADM_DEFAULT = r"ADM|^(?i:adm-)"
+ADM_DEFAULT_LABEL = "uppercase 'ADM' in the username, or an email local part starting with 'adm-'"
+
 
 def analyze(n8n: dict, platform_env: dict, version: dict, probes: dict, catalog: dict, policy: dict, *,
             instance_id: str, client_name: str, ai_client: "ai_mod.AzureOpenAI | None" = None,
@@ -22,15 +26,14 @@ def analyze(n8n: dict, platform_env: dict, version: dict, probes: dict, catalog:
             exceptions: list[dict] | None = None, adm_pattern: str | None = None) -> dict:
     # Admin-account naming differs per client. The default (uppercase ADM in the username, or
     # an adm- prefix) was one client's convention; --adm-pattern replaces it for another.
-    if adm_pattern:
-        import re as _re
-        rx = _re.compile(adm_pattern)
-        for u in n8n.get("users") or []:
-            u["is_adm_account"] = bool(rx.search(str(u.get("email") or "").split("@")[0]))
-        policy = {**policy, "_adm_convention_label": f"email local part matching /{adm_pattern}/"}
+    # n8n has no username field, so the email local part stands in for it.
+    rx = re.compile(adm_pattern or ADM_DEFAULT)
+    for u in n8n.get("users") or []:
+        u["is_adm_account"] = bool(rx.search(str(u.get("email") or "").split("@")[0]))
+    adm_label = f"email local part matching /{adm_pattern}/" if adm_pattern else ADM_DEFAULT_LABEL
 
     # ------------------------------------------------------------------ platform
-    ctx = plat.build_context(n8n, platform_env, version, probes, catalog, policy, edition, vantage)
+    ctx = plat.build_context(n8n, platform_env, version, probes, catalog, policy, edition, vantage, adm_label)
     p_results = plat.evaluate(ctx)
     p_findings = plat.emit(ctx, p_results, catalog, policy, instance_id)
     log.info("platform: %d controls — %d fail, %d not assessed",

@@ -6,6 +6,7 @@ import logging
 import os
 import stat
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -21,18 +22,10 @@ log = logging.getLogger("n8naudit")
 
 def setup_logging(verbose: bool = False, logfile: Path | None = None) -> None:
     fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s", "%H:%M:%S")
-    root = logging.getLogger("n8naudit")
-    root.setLevel(logging.DEBUG if verbose else logging.INFO)
-    root.handlers.clear()
-    sh = logging.StreamHandler()
-    sh.setFormatter(fmt)
-    sh.setLevel(logging.DEBUG if verbose else logging.INFO)
-    root.addHandler(sh)
-    if logfile:
-        fh = logging.FileHandler(logfile, encoding="utf-8")
-        fh.setFormatter(fmt)
-        fh.setLevel(logging.DEBUG)
-        root.addHandler(fh)
+    log.setLevel(logging.DEBUG if verbose else logging.INFO)
+    log.handlers = [logging.StreamHandler()] + ([logging.FileHandler(logfile, encoding="utf-8")] if logfile else [])
+    for h in log.handlers:
+        h.setFormatter(fmt)
 
 
 def session(ca_bundle: str | None = None, timeout: int = 30) -> requests.Session:
@@ -59,15 +52,15 @@ def load_json(path: Path | str) -> Any:
         return json.load(fh)
 
 
-def write_json(path: Path | str, data: Any, private: bool = False) -> None:
+def write_json(path: Path | str, data: Any) -> None:
+    """Owner-only, atomic. Collected data and results may hold live secrets."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2, ensure_ascii=False, default=str)
     os.replace(tmp, path)
-    if private:
-        restrict(path)
+    restrict(path)
 
 
 def restrict(path: Path | str) -> None:
@@ -97,3 +90,18 @@ def load_policy(path: str | None = None) -> dict:
 
 def now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def parse_ts(value: Any) -> datetime | None:
+    if not value:
+        return None
+    try:
+        ts = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
+def days_since(value: Any) -> int | None:
+    ts = parse_ts(value)
+    return None if ts is None else (datetime.now(timezone.utc) - ts).days

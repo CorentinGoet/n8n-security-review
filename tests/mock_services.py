@@ -17,7 +17,7 @@ AI_REQUESTS: list[str] = []
 
 
 def _workflows():
-    fx = json.loads((HERE / "fixture-vulnerable-workflow.json").read_text())
+    fx = json.loads((HERE / "fixture-vulnerable-workflow.json").read_text(encoding="utf-8"))
     vuln = {"id": "wf-vuln", "name": fx["name"], "active": True, "nodes": fx["nodes"],
             "connections": fx["connections"], "settings": fx["settings"], "pinData": fx["pinData"],
             "createdAt": "2026-06-01T00:00:00Z", "shared": [{"projectId": "p-ops", "role": "workflow:owner"}]}
@@ -167,8 +167,10 @@ class Upstream(BaseHTTPRequestHandler):
         return self._send(404, {})
 
 
-def start(port_n8n=5678, port_up=5690):
-    servers = [ThreadingHTTPServer(("127.0.0.1", port_n8n), N8n), ThreadingHTTPServer(("127.0.0.1", port_up), Upstream)]
+def start():
+    """Start both mocks on free ports. Returns (n8n_url, upstream_url, servers)."""
+    servers = [ThreadingHTTPServer(("127.0.0.1", 0), N8n), ThreadingHTTPServer(("127.0.0.1", 0), Upstream)]
     for s in servers:
         threading.Thread(target=s.serve_forever, daemon=True).start()
-    return servers
+    n8n_url, up_url = (f"http://127.0.0.1:{s.server_address[1]}" for s in servers)
+    return n8n_url, up_url, servers

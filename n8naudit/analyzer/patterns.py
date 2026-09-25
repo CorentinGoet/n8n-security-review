@@ -6,11 +6,12 @@ redactor removes before anything leaves the auditor's machine, and vice versa.
 from __future__ import annotations
 
 import re
-from typing import Any, Callable, Iterator
+from typing import Any, Iterator
 
+# Full extent, not just a prefix: the redactor replaces whatever these match.
 SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
-    (re.compile(r"-{5}BEGIN [A-Z ]*PRIVATE KEY"), "private_key"),
-    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\."), "jwt"),
+    (re.compile(r"-{5}BEGIN [A-Z ]*PRIVATE KEY(?:-{5}[\s\S]*?-{5}END [A-Z ]*PRIVATE KEY-{5})?"), "private_key"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*"), "jwt"),
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "aws_access_key"),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"), "github_token"),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{15,}\b"), "slack_token"),

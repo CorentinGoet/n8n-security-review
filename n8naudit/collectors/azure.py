@@ -23,7 +23,6 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any
 
 import requests
 
@@ -73,10 +72,7 @@ def _read_app(app: dict | None, label: str) -> dict | None:
     if not app or "properties" not in app:
         return None
     props = app["properties"]
-    tpl = props.get("template") or {}
-    cfg = props.get("configuration") or {}
-    ing = cfg.get("ingress")
-    containers = tpl.get("containers") or []
+    containers = (props.get("template") or {}).get("containers") or []
     env: dict[str, dict] = {}
     inline_secrets = []
     for c in containers:
@@ -86,25 +82,13 @@ def _read_app(app: dict | None, label: str) -> dict | None:
                               "via_secret_ref": via, "container": c.get("name") or label}
             if not via and SECRETISH.search(e["name"]) and e.get("value") not in (None, ""):
                 inline_secrets.append(e["name"])
-    restr = (ing or {}).get("ipSecurityRestrictions") or []
     return {
-        "resource_id": app.get("id"), "name": app.get("name"), "location": app.get("location"),
-        "identity_type": (app.get("identity") or {}).get("type", "None"),
+        "name": app.get("name"),
         "args": [a for c in containers for a in (c.get("args") or [])],
         "command": [a for c in containers for a in (c.get("command") or [])],
         "image": [c.get("image") for c in containers if c.get("image")],
-        "env": env, "env_names": sorted(env), "inline_secret_vars": inline_secrets,
-        "secret_names": [s.get("name") for s in cfg.get("secrets") or []],
-        "secrets_from_keyvault": [s.get("name") for s in cfg.get("secrets") or [] if s.get("keyVaultUrl")],
-        "ingress": None if not ing else {
-            "external": ing.get("external") is True, "fqdn": ing.get("fqdn"),
-            "allow_insecure": ing.get("allowInsecure") is True,
-            "client_certificate_mode": ing.get("clientCertificateMode"),
-            "ip_restriction_count": len(restr),
-            "ip_restrictions": [{"name": r.get("name"), "action": r.get("action"),
-                                 "cidr": r.get("ipAddressRange")} for r in restr],
-            "cors_allowed_origins": (ing.get("corsPolicy") or {}).get("allowedOrigins"),
-        },
+        "env": env, "inline_secret_vars": inline_secrets,
+        "ingress": (props.get("configuration") or {}).get("ingress"),
     }
 
 
@@ -120,43 +104,37 @@ def _drift(main: dict, worker: dict | None) -> list[dict]:
             for k in DRIFT_SENSITIVE if rep(main["env"].get(k)) != rep(worker["env"].get(k))]
 
 
-def _envelope(main_raw: dict, worker_raw: dict | None, revisions: dict | None, source: str) -> dict:
+def _envelope(main_raw: dict, worker_raw: dict | None, source: str) -> dict:
     main = _read_app(main_raw, "main")
     if not main:
         raise SystemExit("Azure: the main container app definition has no 'properties' block — "
                          "is this really the output of `az containerapp show -o json`?")
     worker = _read_app(worker_raw, "worker")
-    live = None
-    if revisions and isinstance(revisions.get("value"), list):
-        live = [{"name": r.get("name"), "active": (r.get("properties") or {}).get("active") is True,
-                 "traffic_weight": (r.get("properties") or {}).get("trafficWeight")}
-                for r in revisions["value"]
-                if (r.get("properties") or {}).get("active") or ((r.get("properties") or {}).get("trafficWeight") or 0) > 0]
     env = {k: {**v, "scope": "main"} for k, v in main["env"].items()}
     if worker:
         for k, v in worker["env"].items():
             env.setdefault(k, {**v, "scope": "worker-only"})
     ing = main["ingress"]
+    restricted = bool(ing and ing.get("ipSecurityRestrictions"))
+    cert_mode = (ing or {}).get("clientCertificateMode")
     exposure = ({"status": "unknown", "reason": "the container app has no ingress block"} if not ing else {
-        "status": "ok", "source": "arm", "external": ing["external"], "allow_insecure": ing["allow_insecure"],
-        "ip_restricted": ing["ip_restriction_count"] > 0,
-        "client_cert_required": bool(ing["client_certificate_mode"]) and ing["client_certificate_mode"] != "ignore",
-        "cors_allowed_origins": ing["cors_allowed_origins"],
-        "internet_reachable": ing["external"] and ing["ip_restriction_count"] == 0,
+        "status": "ok", "source": "arm", "external": ing.get("external") is True,
+        "allow_insecure": ing.get("allowInsecure") is True, "ip_restricted": restricted,
+        "client_cert_required": bool(cert_mode) and cert_mode != "ignore",
+        "internet_reachable": ing.get("external") is True and not restricted,
         "evidence": "Azure ingress configuration"})
-    return {
-        "meta": {"collected_at": now_iso(), "source": source, "reader_scope": "container apps"},
-        "azure": {"main": main, "worker": worker, "worker_present": worker is not None,
-                  "worker_drift": _drift(main, worker), "active_revisions": live,
-                  "multiple_active_revisions": bool(live and len(live) > 1)},
-        "env": env,
-        "inline_secret_vars": sorted(set(main["inline_secret_vars"] + (worker["inline_secret_vars"] if worker else []))),
-        "exposure": exposure,
-        "coverage": {"env": "full", "container_app_main": "full",
-                     "container_app_worker": "full" if worker else "none",
-                     "ingress": "full" if ing else "none", "secrets_values": "none",
-                     "postgres_server": "none", "redis_server": "none", "diagnostic_settings": "none"},
-    }
+    inline = sorted(set(main["inline_secret_vars"] + (worker["inline_secret_vars"] if worker else [])))
+    return _plain(env, source, inline, exposure,
+                  azure={"main": main, "worker": worker, "worker_drift": _drift(main, worker)})
+
+
+def _plain(env: dict, source: str, inline: list, exposure: dict, azure: dict | None = None) -> dict:
+    azure = {"main": {"args": [], "command": [], "image": [], "env": env}, "worker": None, "worker_drift": [],
+             **(azure or {})}
+    return {"meta": {"collected_at": now_iso(), "source": source},
+            "azure": {**azure, "worker_present": azure["worker"] is not None},
+            "env": env, "inline_secret_vars": inline, "exposure": exposure,
+            "coverage": {"env": "none" if source == "none" else "full"}}
 
 
 # --------------------------------------------------------------------------- sources
@@ -184,10 +162,7 @@ def collect_arm(sess: requests.Session, subscription: str, resource_group: str, 
     worker = get(worker_app) if worker_app else None
     if worker_app and not worker:
         log.warning("Azure: worker app '%s' not readable; drift controls will be not_assessed", worker_app)
-    revisions = get(f"{app}/revisions")
-    env = _envelope(main, worker, revisions, f"ARM (live, {how})")
-    env["meta"]["auth"] = how
-    return env
+    return _envelope(main, worker, f"ARM (live, {how})")
 
 
 def collect_export(main_path: str, worker_path: str | None = None) -> dict:
@@ -195,7 +170,7 @@ def collect_export(main_path: str, worker_path: str | None = None) -> dict:
         data = json.loads(Path(p).read_text(encoding="utf-8"))
         # `az containerapp list` returns an array; accept a single-element list too
         return data[0] if isinstance(data, list) and data else data
-    return _envelope(load(main_path), load(worker_path) if worker_path else None, None,
+    return _envelope(load(main_path), load(worker_path) if worker_path else None,
                      f"offline az export ({Path(main_path).name})")
 
 
@@ -242,33 +217,13 @@ def collect_env_file(path: str) -> dict:
                     if not v["via_secret_ref"] and SECRETISH.search(k) and v["value"]
                     and not k.endswith("_FILE"))
     log.info("env file: %d variables read from %s", len(env), Path(path).name)
-    return {
-        "meta": {"collected_at": now_iso(), "source": f"environment file ({Path(path).name})"},
-        "azure": {"main": {"args": [], "command": [], "image": [], "env": env},
-                  "worker": None, "worker_present": False, "worker_drift": [],
-                  "active_revisions": None, "multiple_active_revisions": False},
-        "env": env,
-        "inline_secret_vars": inline,
-        "exposure": {"status": "unknown", "reason": "no ingress configuration in an environment file"},
-        "coverage": {"env": "full", "container_app_main": "none", "container_app_worker": "none",
-                     "ingress": "none", "secrets_values": "full" if inline else "none",
-                     "postgres_server": "none", "redis_server": "none", "diagnostic_settings": "none"},
-    }
+    return _plain(env, f"environment file ({Path(path).name})", inline,
+                  {"status": "unknown", "reason": "no ingress configuration in an environment file"})
 
 
 def empty() -> dict:
     """No platform source at all. Every environment-dependent control becomes not_assessed."""
-    return {
-        "meta": {"collected_at": now_iso(), "source": "none"},
-        "azure": {"main": {"args": [], "command": [], "image": [], "env": {}}, "worker": None,
-                  "worker_present": False, "worker_drift": [], "active_revisions": None,
-                  "multiple_active_revisions": False},
-        "env": {}, "inline_secret_vars": [],
-        "exposure": {"status": "unknown", "reason": "no platform configuration source was provided"},
-        "coverage": {"env": "none", "container_app_main": "none", "container_app_worker": "none",
-                     "ingress": "none", "secrets_values": "none", "postgres_server": "none",
-                     "redis_server": "none", "diagnostic_settings": "none"},
-    }
+    return _plain({}, "none", [], {"status": "unknown", "reason": "no platform configuration source was provided"})
 
 
 def container_image(envelope: dict) -> str | None:

@@ -22,15 +22,9 @@ import json
 import re
 from typing import Any
 
-PATTERNS = [
-    (re.compile(r"-{5}BEGIN [A-Z ]*PRIVATE KEY-{5}[\s\S]*?-{5}END [A-Z ]*PRIVATE KEY-{5}"), "private_key"),
-    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*"), "jwt"),
-    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "aws_access_key"),
-    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"), "github_token"),
-    (re.compile(r"\bglpat-[A-Za-z0-9_-]{15,}\b"), "gitlab_token"),
-    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{15,}\b"), "slack_token"),
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{25,}\b"), "openai_key"),
-    (re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"), "google_api_key"),
+from .patterns import SECRET_PATTERNS
+
+PATTERNS = SECRET_PATTERNS + [
     (re.compile(r"\b[A-Fa-f0-9]{40,}\b"), "hex_blob"),
     (re.compile(r"\b[A-Za-z0-9+/]{48,}={0,2}"), "base64_blob"),
 ]
@@ -100,5 +94,4 @@ class Redactor:
     def verify_clean(self, payload: Any) -> list[dict]:
         """Re-scan after redaction. Anything left is a redactor bug, and the caller must stop."""
         blob = json.dumps(payload, default=str)
-        return [{"kind": kind, "count": len(rx.findall(blob))} for rx, kind in PATTERNS
-                if kind not in ("hex_blob", "base64_blob") and rx.search(blob)]
+        return [{"kind": kind, "count": len(rx.findall(blob))} for rx, kind in SECRET_PATTERNS if rx.search(blob)]

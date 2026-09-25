@@ -13,28 +13,19 @@ Differences from the workflow version, all deliberate:
 """
 from __future__ import annotations
 
-import json
 import re
-from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Callable
 
-from ..common import log
+from ..common import days_since as _days_since, log
+from .patterns import scan_secret
 
 NO_ENV = "no platform configuration source was provided (Azure, az export or env file)"
+# Structural gaps in the public API: these controls are always not_assessed through it.
+NOT_IN_API = "{} not exposed by the public API"
 
 
-def _days_since(v: Any) -> int | None:
-    if not v:
-        return None
-    try:
-        ts = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return (datetime.now(timezone.utc) - ts).days
-
-
-def build_context(n8n: dict, platform: dict, version: dict, probes: dict, catalog: dict,
-                  policy: dict, edition_override: str | None = None, vantage: str = "unspecified") -> dict:
+def build_context(n8n: dict, platform: dict, version: dict, probes: dict, catalog: dict, policy: dict,
+                  edition_override: str | None = None, vantage: str = "unspecified", adm_label: str = "") -> dict:
     controls = [c for c in catalog["controls"] if c["scope"] == "platform"]
     env = platform.get("env") or {}
     env_available = (platform.get("coverage") or {}).get("env") == "full"
@@ -82,20 +73,17 @@ def build_context(n8n: dict, platform: dict, version: dict, probes: dict, catalo
         "users": users, "owners": owners,
         "platform_owner": {"id": owners[0]["id"], "email": owners[0]["email"]} if owners else None,
         "workflows": n8n.get("workflows") or [], "credentials": n8n.get("credentials") or [],
-        "api_keys": n8n.get("api_keys") or [], "variables": n8n.get("variables") or [],
-        "community_packages": n8n.get("community_packages") or [],
-        "settings": n8n.get("settings") or {},
+        "variables": n8n.get("variables") or [], "community_packages": n8n.get("community_packages") or [],
         "azure": platform.get("azure") or {}, "exposure": exposure, "probes": probes or {},
         "inline_secret_vars": platform.get("inline_secret_vars") or [],
         "platform_source": (platform.get("meta") or {}).get("source", "none"),
         "contradictions": contradictions,
         "version": version.get("version") or {}, "advisory_summary": version.get("advisory_summary") or {},
-        "thresholds": policy["thresholds"], "policy": policy, "vantage": vantage,
+        "thresholds": policy["thresholds"], "vantage": vantage, "adm_label": adm_label,
     }
 
 
 def evaluate(C: dict) -> list[dict]:
-    by_id = {c["rule_id"]: c for c in C["controls"]}
     raw = C["raw_env"]
 
     def PASS(**ev): return {"status": "pass", "evidence": ev}
@@ -103,12 +91,11 @@ def evaluate(C: dict) -> list[dict]:
     def NA(reason): return {"status": "not_assessed", "evidence": {"reason": reason}}
     def T(name): return C["thresholds"][name]["value"]
 
-    def E(rule_id: str, preferred: str | None = None):
-        names = [preferred] + list((by_id.get(rule_id) or {}).get("env_aliases") or [])
-        for n in names:
-            if n and n in raw:
-                return {"name": n, **raw[n]}
-        return None
+    def E(*names: str):
+        """The first of these variables that is set. Only true synonyms belong here: the catalog's
+        env_aliases also lists related variables, and reading one of those in place of another
+        gives the wrong verdict (a Redis username is not a password)."""
+        return next(({"name": n, **raw[n]} for n in names if n in raw), None)
 
     def B(e, default):
         if not e:
@@ -133,12 +120,6 @@ def evaluate(C: dict) -> list[dict]:
 
     def S(e):
         return None if (not e or e.get("via_secret_ref") or e.get("value") is None) else str(e["value"])
-
-    ent = lambda: C["edition"] == "enterprise"  # noqa: E731
-    settings_ok = lambda: C["coverage"].get("settings") == "full"  # noqa: E731
-
-    def setting(rx):
-        return next(((k, v) for k, v in C["settings"].items() if re.search(rx, k, re.I)), None)
 
     def enterprise_gate():
         if C["edition"] == "community":
@@ -185,18 +166,16 @@ def evaluate(C: dict) -> list[dict]:
 
     @rule("PLT-VER-003", needs_env=False)
     def _():
-        if not settings_ok():
-            return NA("licence details are not exposed by the public API")
-        return PASS() if setting(r"^license\.") else FAIL(detail="no licence present", edition=C["edition"])
+        return NA(NOT_IN_API.format("licence details are"))
 
     @rule("PLT-VER-004")
     def _():
-        b = B(E("PLT-VER-004", "N8N_VERSION_NOTIFICATIONS_ENABLED"), True)
+        b = B(E("N8N_VERSION_NOTIFICATIONS_ENABLED"), True)
         return FAIL(variable=b["name"], value="false") if b["explicit"] and b["v"] is False else PASS()
 
     @rule("PLT-VER-005")
     def _():
-        b = B(E("PLT-VER-005", "N8N_DIAGNOSTICS_ENABLED"), True)
+        b = B(E("N8N_DIAGNOSTICS_ENABLED"), True)
         if b["v"] is True:
             return FAIL(variable=b["name"] or "N8N_DIAGNOSTICS_ENABLED", explicit=b["explicit"],
                         detail="set to true" if b["explicit"] else "unset; enabled by default")
@@ -204,7 +183,7 @@ def evaluate(C: dict) -> list[dict]:
 
     # ------------------------------------------------------------------ network
     def api_enabled_declared():
-        return not B(E("PLT-NET-001", "N8N_PUBLIC_API_DISABLED"), False)["v"]
+        return not B(E("N8N_PUBLIC_API_DISABLED"), False)["v"]
 
     @rule("PLT-NET-001", needs_env=False)
     def _():
@@ -239,7 +218,7 @@ def evaluate(C: dict) -> list[dict]:
             return NA(NO_ENV)
         if not api_enabled_declared():
             return PASS(detail="public API disabled")
-        b = B(E("PLT-NET-002", "N8N_PUBLIC_API_SWAGGERUI_DISABLED"), False)
+        b = B(E("N8N_PUBLIC_API_SWAGGERUI_DISABLED"), False)
         return PASS() if b["v"] is True else FAIL(variable=b["name"] or "N8N_PUBLIC_API_SWAGGERUI_DISABLED",
                                                    probe_reachable=probe.get("reachable"))
 
@@ -255,7 +234,7 @@ def evaluate(C: dict) -> list[dict]:
     @rule("PLT-NET-004", needs_env=False)
     def _():
         tls = probes.get("tls") or {}
-        proto = S(E("PLT-NET-004", "N8N_PROTOCOL"))
+        proto = S(E("N8N_PROTOCOL"))
         if ex.get("allow_insecure") is True:
             return FAIL(allow_insecure=True, protocol=proto)
         if tls.get("plaintext_listener") and tls.get("redirects_to_https") is False:
@@ -267,14 +246,14 @@ def evaluate(C: dict) -> list[dict]:
 
     @rule("PLT-NET-005")
     def _():
-        b = B(E("PLT-NET-005", "N8N_SECURE_COOKIE"), True)
+        b = B(E("N8N_SECURE_COOKIE"), True)
         ev = {"variable": b["name"] or "N8N_SECURE_COOKIE",
               "assurance": "declared configuration only — an unauthenticated probe receives no session cookie"}
         return FAIL(**ev, value="false") if b["explicit"] and b["v"] is False else PASS(**ev)
 
     @rule("PLT-NET-006")
     def _():
-        v = (S(E("PLT-NET-006", "N8N_SAMESITE_COOKIE")) or "lax").lower()
+        v = (S(E("N8N_SAMESITE_COOKIE")) or "lax").lower()
         return FAIL(same_site=v, assurance="declared configuration only") if v == "none" else PASS(same_site=v)
 
     @rule("PLT-NET-007", needs_env=False)
@@ -285,7 +264,7 @@ def evaluate(C: dict) -> list[dict]:
                         verified_by="probe from the auditor workstation")
         if not C["env_available"]:
             return PASS(verified_by="probe", http_status=p.get("http_status")) if p.get("status") == "ok" else NA(NO_ENV)
-        b = B(E("PLT-NET-007", "N8N_METRICS"), False)
+        b = B(E("N8N_METRICS"), False)
         if not b["v"]:
             return PASS(metrics_enabled=False)
         if p.get("status") != "ok":
@@ -298,7 +277,7 @@ def evaluate(C: dict) -> list[dict]:
             return NA("exposure unknown")
         if not ex.get("external"):
             return PASS(detail="not internet-facing")
-        n = N(E("PLT-NET-008", "N8N_PROXY_HOPS"))
+        n = N(E("N8N_PROXY_HOPS"))
         if n is None or n < 1:
             return FAIL(proxy_hops=n, detail="behind a reverse proxy but hop count unset or zero; "
                                              "X-Forwarded-For is attacker-controlled")
@@ -306,7 +285,7 @@ def evaluate(C: dict) -> list[dict]:
 
     @rule("PLT-NET-009")
     def _():
-        sub = E("PLT-NET-009", "N8N_TUNNEL_SUBDOMAIN")
+        sub = E("N8N_TUNNEL_SUBDOMAIN")
         main = C["azure"].get("main") or {}
         args = [str(a) for a in (main.get("args") or []) + (main.get("command") or [])]
         flag = any("--tunnel" in a for a in args)
@@ -314,11 +293,11 @@ def evaluate(C: dict) -> list[dict]:
 
     @rule("PLT-NET-010")
     def _():
-        b = B(E("PLT-NET-010", "N8N_SSRF_PROTECTION_ENABLED"), False)
+        b = B(E("N8N_SSRF_PROTECTION_ENABLED"), False)
         if b["v"] is not True:
             return FAIL(enabled=False, detail="SSRF protection is off by default; workflows can reach internal "
                                               "services and the cloud metadata endpoint")
-        ranges = S(E("PLT-NET-010", "N8N_SSRF_BLOCKED_IP_RANGES")) or ""
+        ranges = S(E("N8N_SSRF_BLOCKED_IP_RANGES")) or ""
         if re.search(r"default", ranges, re.I) or ranges == "":
             return PASS(enabled=True, blocked_ranges=ranges or "default")
         return FAIL(enabled=True, blocked_ranges=ranges,
@@ -326,12 +305,12 @@ def evaluate(C: dict) -> list[dict]:
 
     @rule("PLT-NET-011")
     def _():
-        b = B(E("PLT-NET-011", "N8N_SKIP_AUTH_ON_OAUTH_CALLBACK"), False)
+        b = B(E("N8N_SKIP_AUTH_ON_OAUTH_CALLBACK"), False)
         return FAIL(variable=b["name"], value="true") if b["v"] is True else PASS()
 
     @rule("PLT-NET-012")
     def _():
-        n = N(E("PLT-NET-012", "N8N_PAYLOAD_SIZE_MAX"))
+        n = N(E("N8N_PAYLOAD_SIZE_MAX"))
         if n is None:
             return PASS(detail="unset; n8n default applies")
         return FAIL(payload_size_max_mib=n, threshold=T("payload_size_max_mib")) if n > T("payload_size_max_mib") \
@@ -339,7 +318,7 @@ def evaluate(C: dict) -> list[dict]:
 
     # ------------------------------------------------------------------ database
     def db_type():
-        return (S(E("PLT-DB-001", "DB_TYPE")) or "sqlite").lower()
+        return (S(E("DB_TYPE")) or "sqlite").lower()
 
     @rule("PLT-DB-001")
     def _():
@@ -350,23 +329,23 @@ def evaluate(C: dict) -> list[dict]:
     def _():
         if not db_type().startswith("postgres"):
             return PASS(detail="not applicable to this database type")
-        b = B(E("PLT-DB-002", "DB_POSTGRESDB_SSL_ENABLED"), False)
+        b = B(E("DB_POSTGRESDB_SSL_ENABLED"), False)
         ev = {"assurance": "client-side setting only; server-side enforcement is not visible to this review"}
         return PASS(**ev, ssl_enabled=True) if b["v"] is True else FAIL(**ev, ssl_enabled=False)
 
     @rule("PLT-DB-003")
     def _():
-        b = B(E("PLT-DB-003", "DB_POSTGRESDB_SSL_REJECT_UNAUTHORIZED"), True)
+        b = B(E("DB_POSTGRESDB_SSL_REJECT_UNAUTHORIZED"), True)
         return FAIL(reject_unauthorized=False) if b["explicit"] and b["v"] is False else PASS()
 
     @rule("PLT-DB-004")
     def _():
-        b = B(E("PLT-DB-004", "EXECUTIONS_DATA_PRUNE"), True)
+        b = B(E("EXECUTIONS_DATA_PRUNE"), True)
         return FAIL(pruning=False) if b["v"] is False else PASS(pruning=True)
 
     @rule("PLT-DB-005")
     def _():
-        n = N(E("PLT-DB-005", "EXECUTIONS_DATA_MAX_AGE"))
+        n = N(E("EXECUTIONS_DATA_MAX_AGE"))
         if n is None:
             return PASS(detail="unset; n8n default applies")
         lim = T("execution_retention_max_hours")
@@ -375,25 +354,20 @@ def evaluate(C: dict) -> list[dict]:
 
     @rule("PLT-DB-006")
     def _():
-        v = (S(E("PLT-DB-006", "EXECUTIONS_DATA_SAVE_ON_SUCCESS")) or "all").lower()
-        redacted = settings_ok() and bool(setting(r"redact"))
-        return FAIL(save_on_success=v, redaction_enabled=redacted) if v == "all" and not redacted \
-            else PASS(save_on_success=v, redaction_enabled=redacted)
+        v = (S(E("EXECUTIONS_DATA_SAVE_ON_SUCCESS")) or "all").lower()
+        # redaction settings are not exposed by the public API, so they cannot offset "all"
+        return FAIL(save_on_success=v, redaction_enabled=False) if v == "all" \
+            else PASS(save_on_success=v, redaction_enabled=False)
 
     @rule("PLT-DB-007", needs_env=False)
     def _():
-        g = enterprise_gate()
-        if g:
-            return g
-        if not settings_ok():
-            return NA("redaction settings are not exposed by the public API")
-        return PASS() if setting(r"redact") else FAIL(redaction_enabled=False)
+        return enterprise_gate() or NA(NOT_IN_API.format("redaction settings are"))
 
     @rule("PLT-DB-008")
     def _():
         if not C["queue_mode"]:
             return NA("instance is not running in queue mode")
-        e = E("PLT-DB-008", "QUEUE_BULL_REDIS_PASSWORD")
+        e = E("QUEUE_BULL_REDIS_PASSWORD")
         return PASS(password_configured=True, via_secret_ref=e["via_secret_ref"]) if e \
             else FAIL(password_configured=False)
 
@@ -401,15 +375,15 @@ def evaluate(C: dict) -> list[dict]:
     def _():
         if not C["queue_mode"]:
             return NA("instance is not running in queue mode")
-        b = B(E("PLT-DB-009", "QUEUE_BULL_REDIS_TLS"), False)
+        b = B(E("QUEUE_BULL_REDIS_TLS"), False)
         ev = {"assurance": "client-side setting only"}
         return PASS(**ev, tls=True) if b["v"] is True else FAIL(**ev, tls=False)
 
     # ------------------------------------------------------------------ IAM
     def sso_on():
-        saml = B(E("PLT-IAM-001", "N8N_SSO_SAML_ENABLED"), False)["v"]
-        oidc = B(E("PLT-IAM-001", "N8N_SSO_OIDC_ENABLED"), False)["v"]
-        return saml or oidc or (settings_ok() and bool(setting(r"sso|saml|oidc")))
+        saml = B(E("N8N_SSO_SAML_ENABLED"), False)["v"]
+        oidc = B(E("N8N_SSO_OIDC_ENABLED"), False)["v"]
+        return saml or oidc
 
     @rule("PLT-IAM-001")
     def _():
@@ -420,28 +394,17 @@ def evaluate(C: dict) -> list[dict]:
 
     @rule("PLT-IAM-002", needs_env=False)
     def _():
-        g = enterprise_gate()
-        if g:
-            return g
-        if C["coverage"].get("user_local_password") != "full":
-            return NA("local password state is not exposed by the public API")
-        if not sso_on():
-            return NA("SSO is not enabled, so local login is the only mechanism")
-        bad = [u for u in C["users"] if u.get("has_password") is True and u.get("role") != "global:owner"
-               and not u.get("disabled")]
-        return FAIL(count=len(bad), affected_users=[u["email"] for u in bad]) if bad else PASS()
+        return enterprise_gate() or NA(NOT_IN_API.format("local password state is"))
 
     @rule("PLT-IAM-003")
     def _():
         g = enterprise_gate()
         if g:
             return g
-        b = B(E("PLT-IAM-003", "N8N_SECURITY_POLICY_ENFORCE_MFA"), False)
-        managed = B(E("PLT-IAM-003", "N8N_SECURITY_POLICY_MANAGED_BY_ENV"), False)["v"]
+        b = B(E("N8N_SECURITY_POLICY_ENFORCE_MFA"), False)
+        managed = B(E("N8N_SECURITY_POLICY_MANAGED_BY_ENV"), False)["v"]
         if b["v"] is True:
             return PASS(enforced=True, managed_by_env=managed)
-        if settings_ok() and setting(r"mfa|security.?policy"):
-            return PASS(enforced=True, source="settings")
         return FAIL(enforced=False, managed_by_env=managed,
                     note="judged from environment variables; enforcement set in the UI is not visible to the public API")
 
@@ -461,9 +424,7 @@ def evaluate(C: dict) -> list[dict]:
         bad = [u for u in priv if not u.get("is_adm_account")]
         if bad:
             return FAIL(count=len(bad), affected_users=[{"email": u["email"], "role": u["role"]} for u in bad],
-                        convention=C["policy"].get("_adm_convention_label",
-                                                   "uppercase 'ADM' in the username, or an email local part "
-                                                   "starting with 'adm-'"))
+                        convention=C["adm_label"])
         return PASS(privileged_accounts=len(priv), all_conform=True)
 
     @rule("PLT-IAM-006", needs_env=False)
@@ -473,14 +434,7 @@ def evaluate(C: dict) -> list[dict]:
 
     @rule("PLT-IAM-007", needs_env=False)
     def _():
-        if C["coverage"].get("user_last_active") != "full":
-            return NA("last sign-in time is not exposed by the public API")
-        lim = T("user_dormancy_days")
-        bad = [u for u in C["users"] if not u.get("disabled") and not u.get("is_pending")
-               and (u.get("last_active_at") is None or (_days_since(u["last_active_at"]) or 0) > lim)]
-        return FAIL(count=len(bad), threshold_days=lim,
-                    affected_users=[{"email": u["email"], "days": _days_since(u.get("last_active_at"))} for u in bad]) \
-            if bad else PASS(threshold_days=lim)
+        return NA(NOT_IN_API.format("last sign-in time is"))
 
     @rule("PLT-IAM-008", needs_env=False)
     def _():
@@ -492,13 +446,11 @@ def evaluate(C: dict) -> list[dict]:
 
     @rule("PLT-IAM-009", needs_env=False)
     def _():
-        if C["coverage"].get("api_keys") != "full":
-            return NA("the API key inventory is not exposed by the public API")
-        return PASS(key_count=len(C["api_keys"]))
+        return NA(NOT_IN_API.format("the API key inventory is"))
 
     @rule("PLT-IAM-011")
     def _():
-        b = B(E("PLT-IAM-011", "N8N_USER_MANAGEMENT_DISABLED"), False)
+        b = B(E("N8N_USER_MANAGEMENT_DISABLED"), False)
         return FAIL(variable=b["name"], value="true", detail="the editor is unauthenticated") if b["v"] is True else PASS()
 
     @rule("PLT-IAM-012", needs_env=False)
@@ -510,17 +462,12 @@ def evaluate(C: dict) -> list[dict]:
 
     @rule("PLT-IAM-013", needs_env=False)
     def _():
-        g = enterprise_gate()
-        if g:
-            return g
-        if not settings_ok():
-            return NA("email verification settings are not exposed by the public API")
-        return PASS() if setting(r"email.?verif") else FAIL(email_verification_required=False)
+        return enterprise_gate() or NA(NOT_IN_API.format("email verification settings are"))
 
     # ------------------------------------------------------------------ credentials
     @rule("PLT-CRED-001")
     def _():
-        e = E("PLT-CRED-001", "N8N_ENCRYPTION_KEY")
+        e = E("N8N_ENCRYPTION_KEY", "N8N_ENCRYPTION_KEY_FILE")
         return PASS(variable=e["name"], via_secret_ref=e["via_secret_ref"]) if e else \
             FAIL(detail="no encryption key variable is set; n8n generates one and persists it inside the container")
 
@@ -534,7 +481,7 @@ def evaluate(C: dict) -> list[dict]:
 
     @rule("PLT-CRED-003")
     def _():
-        b = B(E("PLT-CRED-003", "N8N_ENCRYPTION_KEY_ROTATION_ENABLED"), False)
+        b = B(E("N8N_ENCRYPTION_KEY_ROTATION_ENABLED"), False)
         return PASS(rotation_enabled=True) if b["v"] is True else FAIL(rotation_enabled=False)
 
     def cred_gate():
@@ -586,25 +533,16 @@ def evaluate(C: dict) -> list[dict]:
 
     @rule("PLT-CRED-008", needs_env=False)
     def _():
-        g = enterprise_gate()
-        if g:
-            return g
-        if not settings_ok():
-            return NA("external secrets settings are not exposed by the public API")
-        return PASS() if setting(r"external.?secret") else FAIL(external_secrets_configured=False)
+        return enterprise_gate() or NA(NOT_IN_API.format("external secrets settings are"))
 
     @rule("PLT-CRED-009", needs_env=False)
     def _():
         if C["coverage"].get("variables") != "full":
             return NA("instance variables could not be listed (licensed feature, or missing scope)")
-        pats = [(r"^-{5}BEGIN [A-Z ]*PRIVATE KEY", "private_key"), (r"^eyJ[A-Za-z0-9_-]{10,}\.", "jwt"),
-                (r"^(AKIA|ASIA)[0-9A-Z]{16}$", "aws_access_key"), (r"^gh[pousr]_[A-Za-z0-9]{20,}$", "github_token"),
-                (r"^xox[baprs]-[A-Za-z0-9-]{10,}$", "slack_token"), (r"^sk-[A-Za-z0-9_-]{20,}$", "openai_key"),
-                (r"^[A-Za-z0-9+/]{40,}={0,2}$", "long_base64")]
         hits = []
         for v in C["variables"]:
             val = "" if v.get("value") is None else str(v["value"])
-            m = next((kind for rx, kind in pats if re.search(rx, val)), None)
+            m = scan_secret(val) or ("long_base64" if re.fullmatch(r"[A-Za-z0-9+/]{40,}={0,2}", val) else None)
             if m:
                 hits.append({"key": v.get("key"), "match": m})
             elif re.search(r"(KEY|PASSWORD|SECRET|TOKEN|CREDENTIAL|PASSWD)", str(v.get("key")), re.I) and len(val) >= 12:
@@ -616,17 +554,17 @@ def evaluate(C: dict) -> list[dict]:
     # ------------------------------------------------------------------ isolation
     @rule("PLT-ISO-001")
     def _():
-        b = B(E("PLT-ISO-001", "N8N_RUNNERS_ENABLED"), True)
+        b = B(E("N8N_RUNNERS_ENABLED"), True)
         return FAIL(runners_enabled=False) if b["explicit"] and b["v"] is False else PASS(runners_enabled=True)
 
     @rule("PLT-ISO-002")
     def _():
-        m = (S(E("PLT-ISO-002", "N8N_RUNNERS_MODE")) or "internal").lower()
+        m = (S(E("N8N_RUNNERS_MODE")) or "internal").lower()
         return PASS(mode=m) if m == "external" else FAIL(mode=m)
 
     @rule("PLT-ISO-003")
     def _():
-        b = B(E("PLT-ISO-003", "N8N_BLOCK_ENV_ACCESS_IN_NODE"), True)
+        b = B(E("N8N_BLOCK_ENV_ACCESS_IN_NODE"), True)
         declared = (raw.get("N8N_BLOCK_ENV_ACCESS_IN_NODE") or {}).get("value", "unset (blocked by default in 2.x)")
         return FAIL(verified_by="configuration", blocked=False, declared=declared) if b["v"] is False \
             else PASS(verified_by="configuration", blocked=True, declared=declared,
@@ -634,8 +572,8 @@ def evaluate(C: dict) -> list[dict]:
 
     @rule("PLT-ISO-004")
     def _():
-        ext = S(E("PLT-ISO-004", "NODE_FUNCTION_ALLOW_EXTERNAL")) or ""
-        bi = S(E("PLT-ISO-004", "NODE_FUNCTION_ALLOW_BUILTIN")) or ""
+        ext = S(E("NODE_FUNCTION_ALLOW_EXTERNAL")) or ""
+        bi = S(E("NODE_FUNCTION_ALLOW_BUILTIN")) or ""
         allv = f"{ext},{bi}"
         dangerous = ["child_process", "fs", "net", "http", "https", "dns", "vm", "cluster", "worker_threads"]
         wildcard = bool(re.search(r"(^|,)\s*\*\s*($|,)", allv))
@@ -645,7 +583,7 @@ def evaluate(C: dict) -> list[dict]:
 
     @rule("PLT-ISO-005")
     def _():
-        v = S(E("PLT-ISO-005", "N8N_RESTRICT_FILE_ACCESS_TO"))
+        v = S(E("N8N_RESTRICT_FILE_ACCESS_TO"))
         if not v:
             return FAIL(restricted_to=None, detail="file-reading nodes can access any path the container user can read")
         bad = [p.strip() for p in re.split(r"[;:,]", v) if p.strip() in ("/", "/etc", "/root", "/proc", "/var", "/usr", "/home")]
@@ -653,18 +591,18 @@ def evaluate(C: dict) -> list[dict]:
 
     @rule("PLT-ISO-006")
     def _():
-        b = B(E("PLT-ISO-006", "N8N_BLOCK_FILE_ACCESS_TO_N8N_FILES"), True)
+        b = B(E("N8N_BLOCK_FILE_ACCESS_TO_N8N_FILES"), True)
         return FAIL(blocked=False) if b["v"] is False else PASS(blocked=True)
 
     @rule("PLT-ISO-007")
     def _():
-        exv = S(E("PLT-ISO-007", "NODES_EXCLUDE")) or ""
+        exv = S(E("NODES_EXCLUDE")) or ""
         return PASS(nodes_exclude=exv) if re.search(r"executeCommand", exv, re.I) else \
             FAIL(nodes_exclude=exv or "(empty)", detail="the Execute Command node is available to every workflow author")
 
     @rule("PLT-ISO-008")
     def _():
-        b = B(E("PLT-ISO-008", "N8N_COMMUNITY_PACKAGES_ENABLED"), True)
+        b = B(E("N8N_COMMUNITY_PACKAGES_ENABLED"), True)
         if b["v"] is not True:
             return PASS(enabled=False)
         pk = C["community_packages"]
@@ -673,12 +611,12 @@ def evaluate(C: dict) -> list[dict]:
 
     @rule("PLT-ISO-009")
     def _():
-        b = B(E("PLT-ISO-009", "N8N_COMMUNITY_PACKAGES_ALLOW_TOOL_USAGE"), False)
+        b = B(E("N8N_COMMUNITY_PACKAGES_ALLOW_TOOL_USAGE"), False)
         return FAIL(allow_tool_usage=True) if b["v"] is True else PASS()
 
     @rule("PLT-ISO-010")
     def _():
-        b = B(E("PLT-ISO-010", "N8N_NATIVE_PYTHON_RUNNER_ENABLED"), False)
+        b = B(E("N8N_NATIVE_PYTHON_RUNNER_ENABLED", "N8N_PYTHON_ENABLED"), False)
         if b["v"] is not True:
             return PASS(python_enabled=False)
         used = any(n.get("type") == "n8n-nodes-base.code" and (n.get("parameters") or {}).get("language") == "python"
@@ -687,7 +625,7 @@ def evaluate(C: dict) -> list[dict]:
 
     @rule("PLT-ISO-011")
     def _():
-        b = B(E("PLT-ISO-011", "N8N_TEMPLATES_ENABLED"), True)
+        b = B(E("N8N_TEMPLATES_ENABLED"), True)
         return FAIL(templates_enabled=True) if b["v"] is True else PASS(templates_enabled=False)
 
     @rule("PLT-ISO-012")
@@ -703,48 +641,33 @@ def evaluate(C: dict) -> list[dict]:
     # ------------------------------------------------------------------ logging
     @rule("PLT-LOG-001")
     def _():
-        lvl = (S(E("PLT-LOG-001", "N8N_LOG_LEVEL")) or "info").lower()
+        lvl = (S(E("N8N_LOG_LEVEL")) or "info").lower()
         return FAIL(log_level=lvl) if lvl in ("error", "silent") else PASS(log_level=lvl)
 
     @rule("PLT-LOG-002")
     def _():
-        out = (S(E("PLT-LOG-002", "N8N_LOG_OUTPUT")) or "console").lower()
+        out = (S(E("N8N_LOG_OUTPUT")) or "console").lower()
         ev = {"log_output": out, "assurance": "n8n-side setting only; log forwarding at the hosting layer "
                                               "is not visible to this review"}
         return FAIL(**ev) if out == "console" else PASS(**ev)
 
     @rule("PLT-LOG-003", needs_env=False)
     def _():
-        g = enterprise_gate()
-        if g:
-            return g
-        if not settings_ok():
-            return NA("log streaming configuration is not exposed by the public API")
-        return PASS() if setting(r"log.?stream") else FAIL(log_streaming_configured=False)
+        return enterprise_gate() or NA(NOT_IN_API.format("log streaming configuration is"))
 
     @rule("PLT-LOG-004", needs_env=False)
     def _():
-        g = enterprise_gate()
-        if g:
-            return g
-        if not settings_ok():
-            return NA("log streaming configuration is not exposed by the public API")
-        s = setting(r"log.?stream")
-        if not s:
-            return NA("log streaming is not configured")
-        blob = json.dumps(s[1]).lower()
-        missing = [n for n in ("audit", "auth", "credential", "user") if n not in blob]
-        return FAIL(missing_event_categories=missing) if missing else PASS()
+        return enterprise_gate() or NA(NOT_IN_API.format("log streaming configuration is"))
 
     @rule("PLT-LOG-005")
     def _():
         g = enterprise_gate()
         if g:
             return g
-        b = B(E("PLT-LOG-005", "N8N_WORKFLOW_HISTORY_ENABLED"), True)
+        b = B(E("N8N_WORKFLOW_HISTORY_ENABLED"), True)
         if b["v"] is False:
             return FAIL(enabled=False)
-        h = N(E("PLT-LOG-005", "N8N_WORKFLOW_HISTORY_PRUNE_TIME"))
+        h = N(E("N8N_WORKFLOW_HISTORY_PRUNE_TIME"))
         lim = T("workflow_history_min_days")
         if h is None:
             return PASS(enabled=True, prune_time="unset (unlimited on Enterprise)")

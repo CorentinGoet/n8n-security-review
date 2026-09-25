@@ -133,14 +133,17 @@ and the API key inventory. The report lists them under *Scope & method*.
 ## Tests
 
 ```bash
-python tests/run_e2e.py
+pip install pytest
+python -m pytest
 ```
 
-Runs the CLI end to end against local mock services (n8n, Azure OpenAI, GitHub, OSV) with a
-deliberately vulnerable workflow, once with AI and once without. The mock model behaves
-adversarially — it hallucinates rule IDs and obeys a prompt injection — so the checks prove
-the tool enforces its own guarantees rather than trusting the model. It also inspects every
-request sent to the model to confirm no secret or internal host reached it.
+Unit tests cover each rule family, taint analysis, redaction, scoring and grade caps, exceptions,
+the collectors (CVSS, version resolution, env files, Azure exports, API paging, probes) and the
+report. `tests/test_e2e.py` runs the CLI end to end against local mock services (n8n, Azure
+OpenAI, GitHub, OSV) with a deliberately vulnerable workflow: with AI, without AI, and as separate
+collect / analyze / report stages. The mock model behaves adversarially — it hallucinates rule
+IDs and obeys a prompt injection — so the checks prove the tool enforces its own guarantees rather
+than trusting the model, and every request sent to it is inspected for secrets and internal hosts.
 
 ## Relationship to the n8n-hosted audit
 

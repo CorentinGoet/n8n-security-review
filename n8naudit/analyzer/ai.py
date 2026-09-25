@@ -21,6 +21,7 @@ from typing import Any
 import requests
 
 from ..common import log
+from .workflows import effective_severity, make_finding
 
 FAMILY_ROLE = {
     "code_review": "a JavaScript and Python reviewer examining the body of an n8n Code node",
@@ -180,7 +181,6 @@ def review(client: AzureOpenAI, queue: list[dict], catalog: dict) -> dict:
 def merge(findings: list[dict], reviews: list[dict], catalog: dict, policy: dict, platform_facts: dict,
           users: dict, owners_by_wf: dict, instance_id: str) -> list[dict]:
     """Add the model's findings. It may enrich a deterministic finding, never remove one."""
-    from .workflows import effective_severity
     by_id = {c["rule_id"]: c for c in catalog["controls"]}
     ladder = policy["severity"]["ladder"]
     handling = (policy.get("llm_review") or {}).get("confidence_handling") or {"high": "score_bearing",
@@ -192,28 +192,18 @@ def merge(findings: list[dict], reviews: list[dict], catalog: dict, policy: dict
             c = by_id.get(f["rule_id"])
             if not c:
                 continue
-            fid = "|".join([instance_id, "workflow", str(rev["workflow_id"]), str(rev["node_id"]), f["rule_id"]])
-            if fid in existing:
-                e = existing[fid]
-                e["evidence"] = {**e["evidence"], "ai_evidence": f["evidence"], "ai_confidence": f["confidence"]}
-                e["confirmed_by_ai"] = True
-                continue
             sev = effective_severity(c, {"tainted": rev["tainted"], "reaches_dangerous_node": rev["reaches_dangerous_node"]},
                                      ladder, platform_facts)
-            owner = owners_by_wf.get(rev["workflow_id"])
-            existing[fid] = {
-                "finding_id": fid, "rule_id": f["rule_id"], "title": c["title"], "category": c["category"],
-                "severity_base": c["severity"], "severity": sev, "severity_escalated": sev != c["severity"],
-                "warning_only": bool(c.get("warning_only")), "scope_type": "workflow", "scope_id": rev["workflow_id"],
-                "scope_name": rev["workflow_name"], "node_id": rev["node_id"], "node_name": rev["node_name"],
-                "node_type": rev["node_type"], "detection": c["detection"], "confidence": f["confidence"],
-                "informational": handling.get(f["confidence"]) != "score_bearing",
-                "tainted": rev["tainted"],
-                "evidence": {"ai_evidence": f["evidence"], "tainted_input": f["tainted_input"],
-                             "reviewed_by": "AI", "prompt_family": rev["prompt_family"]},
-                "impact": c["impact"], "remediation": c["remediation"], "doc_url": c["doc_url"],
-                "owasp": c.get("owasp"), "owner_email": owner,
-            }
+            new = make_finding(c, instance_id, rev["workflow_id"], rev["workflow_name"], rev["node_id"], rev["node_name"],
+                               rev["node_type"], sev, confidence=f["confidence"],
+                               informational=handling.get(f["confidence"]) != "score_bearing", tainted=rev["tainted"],
+                               evidence={"ai_evidence": f["evidence"], "tainted_input": f["tainted_input"],
+                                         "reviewed_by": "AI", "prompt_family": rev["prompt_family"]},
+                               owner_email=owners_by_wf.get(rev["workflow_id"]))
+            e = existing.setdefault(new["finding_id"], new)
+            if e is not new:
+                e["evidence"] = {**e["evidence"], "ai_evidence": f["evidence"], "ai_confidence": f["confidence"]}
+                e["confirmed_by_ai"] = True
     return list(existing.values())
 
 
