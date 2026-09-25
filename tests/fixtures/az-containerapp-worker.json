@@ -1,0 +1,7 @@
+{"name":"ca-n8n-worker","properties":{"configuration":{},
+ "template":{"containers":[{"name":"worker","image":"docker.n8n.io/n8nio/n8n:2.10.0","env":[
+    {"name":"DB_TYPE","value":"postgresdb"},
+    {"name":"N8N_ENCRYPTION_KEY","secretRef":"enc-key"},
+    {"name":"N8N_RUNNERS_MODE","value":"internal"},
+    {"name":"N8N_BLOCK_ENV_ACCESS_IN_NODE","value":"true"},
+    {"name":"EXECUTIONS_MODE","value":"queue"}]}]}}}

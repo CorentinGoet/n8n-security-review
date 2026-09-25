@@ -1,0 +1,18 @@
+{"id":"/subscriptions/0000/resourceGroups/rg-n8n/providers/Microsoft.App/containerApps/ca-n8n-main",
+ "name":"ca-n8n-main","location":"francecentral","identity":{"type":"None"},
+ "properties":{
+  "configuration":{
+   "ingress":{"external":true,"fqdn":"n8n.client.example","targetPort":5678,"allowInsecure":false,
+              "ipSecurityRestrictions":[],"clientCertificateMode":"ignore"},
+   "secrets":[{"name":"db-password"},{"name":"enc-key","keyVaultUrl":"https://kv.vault.azure.net/secrets/enc"}]},
+  "template":{"containers":[{"name":"n8n","image":"docker.n8n.io/n8nio/n8n:2.10.0","env":[
+    {"name":"DB_TYPE","value":"postgresdb"},
+    {"name":"DB_POSTGRESDB_PASSWORD","secretRef":"db-password"},
+    {"name":"N8N_ENCRYPTION_KEY","secretRef":"enc-key"},
+    {"name":"N8N_RUNNERS_MODE","value":"internal"},
+    {"name":"N8N_BLOCK_ENV_ACCESS_IN_NODE","value":"false"},
+    {"name":"EXECUTIONS_MODE","value":"queue"},
+    {"name":"QUEUE_BULL_REDIS_PASSWORD","value":"redis-plaintext-pw-123"},
+    {"name":"N8N_SECURE_COOKIE","value":"false"},
+    {"name":"N8N_COMMUNITY_PACKAGES_ENABLED","value":"true"},
+    {"name":"N8N_PUBLIC_API_DISABLED","value":"false"}]}]}}}

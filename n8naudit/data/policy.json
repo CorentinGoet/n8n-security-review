@@ -1,0 +1,305 @@
+{
+  "policy_version": "1.1.0",
+  "applies_to_catalog": ">=1.3.0",
+  "severity": {
+    "ladder": [
+      "low",
+      "medium",
+      "high",
+      "critical"
+    ],
+    "weights": {
+      "critical": 10,
+      "high": 5,
+      "medium": 2,
+      "low": 1
+    },
+    "modifiers": {
+      "enabled": true,
+      "step_is_one_ladder_level": true,
+      "clamp_low": "low",
+      "clamp_high": "critical",
+      "note": "A control declaring severity_modifiers of '+2' moves two levels up the ladder from its base severity, then clamps. Modifiers are applied by SEC-07 after detection and before weighting."
+    },
+    "cvss_mapping": {
+      "note": "Lower bound of the CVSS v3.1/v4.0 base score for each ladder level. Used by controls declaring severity_source: cvss_max.",
+      "critical": 9.0,
+      "high": 7.0,
+      "medium": 4.0,
+      "low": 0.0
+    },
+    "severity_source_options": {
+      "catalog": "Default. Severity comes from the control's severity field, then modifiers apply.",
+      "cvss_max": "Severity is derived from the highest CVSS score in the finding evidence, floored at the control's declared severity."
+    }
+  },
+  "scoring": {
+    "model": "control_point",
+    "note": "Each applicable control resolves to pass, fail or not_assessed per scope. A control fails if it has at least one open, non-accepted finding in that scope. Score = 100 * (weight of passing) / (weight of assessed).",
+    "exclude_from_denominator": [
+      "not_assessed"
+    ],
+    "exclude_entirely": [
+      "warning_only",
+      "accepted",
+      "gone"
+    ],
+    "workflow_aggregation": "pooled",
+    "workflow_aggregation_options": {
+      "pooled": "Sum control weights across all workflows. A workflow with 30 applicable controls influences the aggregate more than one with 5. Recommended.",
+      "mean_of_scores": "Average the per-workflow scores. Gives every workflow equal weight regardless of size, so a trivial workflow can mask a complex one."
+    },
+    "global_score_composition": {
+      "platform": 0.5,
+      "workflows": 0.5
+    },
+    "category_multipliers": {
+      "Authentication & access control": 1.0,
+      "Network & exposure": 1.0,
+      "Code & node isolation": 1.0,
+      "Database & execution data": 1.0,
+      "Credentials & secrets": 1.0,
+      "Version & licensing": 1.0,
+      "Logging & monitoring": 1.0,
+      "Code review": 1.0,
+      "Exposure & authentication": 1.0,
+      "Workflow configuration": 1.0,
+      "Dangerous node inventory": 1.0,
+      "HTTP nodes": 1.0,
+      "Database nodes": 1.0,
+      "Filesystem nodes": 1.0,
+      "AI agent nodes": 1.0,
+      "System command nodes": 1.0,
+      "Workflow health": 1.0
+    },
+    "bands": [
+      {
+        "id": "good",
+        "min": 85,
+        "label": "Good",
+        "colour": "green"
+      },
+      {
+        "id": "acceptable",
+        "min": 70,
+        "label": "Acceptable",
+        "colour": "amber"
+      },
+      {
+        "id": "needs_attention",
+        "min": 50,
+        "label": "Needs attention",
+        "colour": "orange"
+      },
+      {
+        "id": "poor",
+        "min": 0,
+        "label": "Poor",
+        "colour": "red"
+      }
+    ],
+    "caps": {
+      "enabled": true,
+      "by_open_severity": {
+        "critical": "needs_attention"
+      },
+      "applies_to_scopes": [
+        "global",
+        "platform",
+        "workflow"
+      ],
+      "uses_effective_severity": true,
+      "cap_numeric_score": false,
+      "global_inherits_from_child_scopes": true,
+      "notes": {
+        "band_not_score": "The cap lowers the reported band only. The numeric score is left untouched so the trend line still shows real movement between runs; the report shows both, with cap_reason explaining the gap.",
+        "effective_severity": "Severity after modifiers is what counts. A High control escalated to Critical by the taint modifier triggers the cap; a Critical control reduced below Critical does not.",
+        "excluded_findings": "Findings that are accepted, warning_only or gone do not trigger the cap, since they are excluded from scoring entirely. An expired exception reopens the finding and does trigger it.",
+        "global_inheritance": "A Critical open anywhere on the instance caps the global band, even if the platform scope itself is clean."
+      }
+    }
+  },
+  "thresholds": {
+    "patch_lag_days": {
+      "value": 30,
+      "unit": "days",
+      "used_by": [
+        "PLT-VER-001"
+      ],
+      "description": "Maximum age of the installed release before a finding is raised."
+    },
+    "licence_expiry_warning_days": {
+      "value": 30,
+      "unit": "days",
+      "used_by": [
+        "PLT-VER-003"
+      ],
+      "description": "Raise a finding when the licence expires within this window."
+    },
+    "payload_size_max_mib": {
+      "value": 64,
+      "unit": "MiB",
+      "used_by": [
+        "PLT-NET-012"
+      ],
+      "description": "Accepted ceiling for N8N_PAYLOAD_SIZE_MAX without documented justification."
+    },
+    "execution_retention_max_hours": {
+      "value": 336,
+      "unit": "hours",
+      "used_by": [
+        "PLT-DB-005"
+      ],
+      "description": "Maximum acceptable EXECUTIONS_DATA_MAX_AGE. 336 hours is 14 days."
+    },
+    "user_dormancy_days": {
+      "value": 90,
+      "unit": "days",
+      "used_by": [
+        "PLT-IAM-007"
+      ],
+      "description": "Days without sign-in before an active account is considered dormant."
+    },
+    "pending_invitation_days": {
+      "value": 30,
+      "unit": "days",
+      "used_by": [
+        "PLT-IAM-008"
+      ],
+      "description": "Days an invitation may remain unaccepted before it is a finding."
+    },
+    "api_key_unused_days": {
+      "value": 90,
+      "unit": "days",
+      "used_by": [
+        "PLT-IAM-010"
+      ],
+      "description": "Days without use before an API key is considered abandoned."
+    },
+    "asset_share_max_principals": {
+      "value": 5,
+      "unit": "principals",
+      "used_by": [
+        "PLT-IAM-012"
+      ],
+      "description": "Maximum principals a workflow or credential may be shared with outside its owning project."
+    },
+    "credential_stale_days": {
+      "value": 90,
+      "unit": "days",
+      "used_by": [
+        "PLT-CRED-006"
+      ],
+      "description": "Days without any referencing workflow executing before a credential is considered stale."
+    },
+    "credential_max_workflows": {
+      "value": 10,
+      "unit": "workflows",
+      "used_by": [
+        "PLT-CRED-007"
+      ],
+      "description": "Maximum workflows that may reference a single credential before concentration is a finding."
+    },
+    "credential_max_projects": {
+      "value": 2,
+      "unit": "projects",
+      "used_by": [
+        "PLT-CRED-007"
+      ],
+      "description": "Maximum projects a single credential may be shared across."
+    },
+    "workflow_history_min_days": {
+      "value": 90,
+      "unit": "days",
+      "used_by": [
+        "PLT-LOG-005"
+      ],
+      "description": "Minimum acceptable workflow history retention."
+    },
+    "workflow_error_rate_pct": {
+      "value": 20,
+      "unit": "percent",
+      "used_by": [
+        "WF-HEALTH-001"
+      ],
+      "description": "Error rate over the health window above which a workflow is flagged."
+    },
+    "workflow_health_min_runs": {
+      "value": 10,
+      "unit": "executions",
+      "used_by": [
+        "WF-HEALTH-001"
+      ],
+      "description": "Minimum executions in the health window before the error rate is statistically meaningful."
+    },
+    "workflow_health_window_days": {
+      "value": 7,
+      "unit": "days",
+      "used_by": [
+        "WF-HEALTH-001"
+      ],
+      "description": "Window over which the workflow error rate is computed."
+    },
+    "workflow_abandonment_days": {
+      "value": 90,
+      "unit": "days",
+      "used_by": [
+        "WF-HEALTH-002"
+      ],
+      "description": "Days without execution before an active workflow is considered abandoned. Align with N8N_SECURITY_AUDIT_DAYS_ABANDONED_WORKFLOW if that variable is set."
+    }
+  },
+  "llm_review": {
+    "temperature": 0,
+    "confidence_handling": {
+      "high": "score_bearing",
+      "medium": "score_bearing",
+      "low": "informational"
+    },
+    "informational_findings": {
+      "reported": true,
+      "counts_toward_score": false,
+      "note": "Low-confidence LLM findings appear in a separate 'to triage' section so model hedging does not move the score week to week."
+    },
+    "deterministic_precedence": true,
+    "deterministic_precedence_note": "A deterministic or hybrid control that has fired cannot be cleared by the LLM layer. The LLM may only add findings and add evidence.",
+    "redaction_before_send": true
+  },
+  "exceptions": {
+    "max_duration_days": 180,
+    "expiry_required": true,
+    "on_expiry": "reopen",
+    "on_expiry_note": "An expired exception reverts the finding to open and flags it in the report as 'exception expired' rather than as a new finding.",
+    "required_fields": [
+      "reason",
+      "approved_by",
+      "approved_at",
+      "expires_at"
+    ],
+    "match_types": [
+      "finding_id",
+      "rule_id_and_scope"
+    ],
+    "warn_before_expiry_days": 30
+  },
+  "history": {
+    "recompute_under_current_model": true,
+    "recompute_note": "SEC-08 recomputes every historical run's score using the current catalog and policy before drawing the trend line, so adding controls does not appear as a security regression.",
+    "store_raw_control_results": true,
+    "retain_runs": 104
+  },
+  "reporting": {
+    "not_assessed_display": "grey_slice",
+    "not_assessed_generates_finding": false,
+    "severity_display_order": [
+      "critical",
+      "high",
+      "medium",
+      "low"
+    ],
+    "exec_summary_numbers_are_precomputed": true,
+    "show_cap_reason": true,
+    "trend_line_uses": "score_raw",
+    "band_badge_uses": "band_effective"
+  }
+}

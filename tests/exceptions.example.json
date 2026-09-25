@@ -1,0 +1,14 @@
+[
+  {
+    "match": {"rule_id": "PLT-VER-005"},
+    "reason": "Telemetry reviewed and accepted by the client's DPO",
+    "approved_by": "ciso@client.example",
+    "expires_at": "2027-03-31"
+  },
+  {
+    "match": {"rule_id": "WF-NODE-001", "scope_id": "<workflow id>"},
+    "reason": "Code node reviewed; input is validated upstream",
+    "approved_by": "appsec@client.example",
+    "expires_at": "2026-12-31"
+  }
+]

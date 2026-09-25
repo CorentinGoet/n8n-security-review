@@ -1,0 +1,155 @@
+# n8n security configuration review — one-shot edition
+
+A command-line tool that reviews an n8n instance's security configuration and produces a
+Wavestone-branded HTML report and a findings spreadsheet. It runs the same controls as the
+recurring n8n-hosted audit (catalog 1.3.0, 111 controls), without the history features:
+no run-to-run diff, no trend line, no SharePoint state.
+
+```
+collect ──► analyze ──► report
+  n8n API        deterministic rules      report.html   (self-contained, offline)
+  Azure / file   + optional AI review     findings.xlsx (Platform / Workflows sheets)
+  probes         + scoring                results.json
+```
+
+## Install
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt        # requests; openpyxl and azure-identity are optional
+```
+
+Python 3.9 or later. No other runtime dependency; the report embeds its own fonts and charts.
+
+## Quick start
+
+The n8n API key is read from `N8N_API_KEY` or prompted for. It is never accepted as an
+argument, so it stays out of shell history and process listings.
+
+**Azure Container Apps, live** (needs `az login`, a service principal, or `AZURE_ACCESS_TOKEN`):
+```bash
+export N8N_API_KEY=...
+python n8n_audit.py run --url https://n8n.client.com --client "Client SA" --instance-id prod \
+  --azure-subscription <sub-id> --azure-resource-group rg-n8n \
+  --azure-app ca-n8n-main --azure-worker-app ca-n8n-worker \
+  --internal-domains client.local,client.fr
+```
+
+**Azure, without access** — ask the client to run
+`az containerapp show -g <rg> -n <app> -o json > main.json` (and the same for the worker):
+```bash
+python n8n_audit.py run --url https://n8n.client.com --client "Client SA" \
+  --azure-export main.json --azure-export-worker worker.json
+```
+
+**Not hosted on Azure** — any of `.env`, `printenv` output, `docker exec <c> env`,
+a JSON object, or `docker inspect <container>`:
+```bash
+python n8n_audit.py run --url https://n8n.client.com --client "Client SA" --env-file n8n.env
+```
+
+**Without AI**: add `--no-ai`, or simply leave the Azure OpenAI variables unset.
+
+Stages can also run separately — collect at the client site, analyse and report later:
+```bash
+python n8n_audit.py collect --url ... --client "Client SA"      # writes reviews/<client>-<id>-<date>/collected/
+python n8n_audit.py analyze --dir reviews/client-sa-prod-20260925-1400
+python n8n_audit.py report  --dir reviews/client-sa-prod-20260925-1400
+```
+
+## Access required
+
+| Source | What it needs | If absent |
+|---|---|---|
+| n8n public API | API key of the **instance owner or an admin**; scopes to list users, workflows, projects, credentials, executions, variables, community packages, and **audit** | users/workflows are mandatory; the rest degrade coverage |
+| Platform configuration | Azure **Reader** on the container app(s), *or* an `az containerapp show` export, *or* an env file | 42 environment-dependent controls are *not assessed* |
+| Version & advisories | outbound HTTPS to `api.github.com` and `api.osv.dev` | patch-lag and advisory controls are *not assessed* |
+| AI review (optional) | Azure OpenAI deployment supporting structured outputs | AI-only controls are *not assessed*; summary uses a template |
+
+Azure secret **values** are never requested (`listSecrets` is out of scope on purpose). The
+review only checks whether each secret arrives as a secret reference, which Reader shows.
+
+### Azure OpenAI
+
+```bash
+export AZURE_OPENAI_ENDPOINT=https://<resource>.openai.azure.com
+export AZURE_OPENAI_DEPLOYMENT=<deployment>
+export AZURE_OPENAI_API_KEY=...          # or omit to use Entra ID via azure-identity
+export AZURE_OPENAI_API_VERSION=2024-10-21
+```
+
+## Options worth knowing
+
+| Option | Purpose |
+|---|---|
+| `--vantage internet` | Say the workstation is outside the client network. Probes then stand in for ingress configuration when there is no Azure data. |
+| `--internal-domains a,b` | Extra domains to redact before anything is sent to the AI service. |
+| `--edition community\|enterprise` | Set the licence edition when auto-detection is inconclusive (the public API does not expose it). |
+| `--n8n-version X.Y.Z` | Installed version, if `/audit` cannot report it (read it from the editor's *About* dialog). |
+| `--adm-pattern REGEX` | Client-specific naming of dedicated admin accounts. The default is uppercase `ADM` anywhere in the username, or an `adm-` prefix. |
+| `--exceptions file.json` | Accepted risks: `[{"match": {"rule_id": "...", "scope_id": "..."}, "reason": "...", "approved_by": "...", "expires_at": "2026-12-31"}]` |
+| `--ca-bundle path` | Instances behind a private CA. TLS verification is never disabled. |
+| `--no-probes` | Skip the unauthenticated HTTP probes (`/metrics`, swagger, API root, HTTP→HTTPS). |
+| `--catalog / --policy` | Alternative control catalog or scoring policy (thresholds, weights, bands). |
+
+## Output
+
+```
+reviews/<client>-<instance>-<date>/        (owner-only permissions)
+  report.html      the deliverable — self-contained, opens offline, loads nothing remote
+  findings.xlsx    two sheets, Platform and Workflows, with a status drop-down
+  results.json     everything the report shows, machine-readable
+  review.log
+  collected/       raw collection — contains FULL WORKFLOW DEFINITIONS, which may hold live
+                   secrets. Handle and delete per the engagement's data-handling terms.
+```
+
+## How it judges
+
+- **Controls, not findings, are scored.** Each control is weighted by severity
+  (critical 10, high 5, medium 2, low 1); the score is the weighted share of *assessed*
+  controls that pass. Platform and workflows combine 50/50.
+- **Grade cap.** While any critical finding is open, the grade cannot exceed
+  *Needs attention*. The number is shown unchanged, with the reason.
+- **Not assessed ≠ passed.** A control whose data could not be collected is excluded from
+  the score and listed with its reason. A control that does not apply (a SQL control on a
+  workflow with no database node) is *not applicable* and is not counted at all.
+- **Reachability.** Each workflow is analysed as a graph. Code, command, SQL and file nodes
+  reachable from an untrusted trigger (webhook, form, chat, MCP, email, or an unrestricted
+  sub-workflow call) are graded higher than the same nodes behind a schedule.
+- **AI review, bounded.** Content is redacted and re-scanned before sending; nothing is
+  sent if the re-scan finds a secret. The model can only return rule IDs offered for that
+  node type, can add findings but never remove a deterministic one, and a node it failed
+  to review leaves its AI-only controls *not assessed*. Content attempting to manipulate
+  the reviewer is reported as `WF-CFG-008`, even when the model complied with it.
+
+### Known limits of the public API
+
+These controls are always *not assessed* through the API, whatever the access level:
+licence details, execution-data redaction, email verification, external secrets, log
+streaming and its event selection, local passwords alongside SSO, last sign-in dates,
+and the API key inventory. The report lists them under *Scope & method*.
+
+## Tests
+
+```bash
+python tests/run_e2e.py
+```
+
+Runs the CLI end to end against local mock services (n8n, Azure OpenAI, GitHub, OSV) with a
+deliberately vulnerable workflow, once with AI and once without. The mock model behaves
+adversarially — it hallucinates rule IDs and obeys a prompt injection — so the checks prove
+the tool enforces its own guarantees rather than trusting the model. It also inspects every
+request sent to the model to confirm no secret or internal host reached it.
+
+## Relationship to the n8n-hosted audit
+
+The rule logic is a port of the SEC-04/05/06/07 workflows. A parity run on identical input
+gives the same result on all 64 platform controls. On workflows, three bugs found in the
+workflow version are fixed here:
+
+1. A secret inside a Code node was reported twice (`WF-CODE-004` and `WF-CFG-001`).
+2. `WF-HTTP-002` missed plaintext URLs written as n8n expressions (`=http://...`).
+3. Sticky notes never reached the AI review, so a prompt-injection note went unseen.
+
+The first two are worth backporting to SEC-05.
