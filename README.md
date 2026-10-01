@@ -5,6 +5,10 @@ Wavestone-branded HTML report and a findings spreadsheet. It runs the same contr
 recurring n8n-hosted audit (catalog 1.3.0, 111 controls), without the history features:
 no run-to-run diff, no trend line, no SharePoint state.
 
+For the recurring review, the same analysis also ships as an n8n workflow that runs weekly on
+the instance it audits, keeps the run history in SharePoint and emails the report: see
+[Weekly n8n workflow](#weekly-n8n-workflow).
+
 ```
 collect ──► analyze ──► report
   n8n API        deterministic rules      report.html   (self-contained, offline)
@@ -130,10 +134,69 @@ licence details, execution-data redaction, email verification, external secrets,
 streaming and its event selection, local passwords alongside SSO, last sign-in dates,
 and the API key inventory. The report lists them under *Scope & method*.
 
+## Weekly n8n workflow
+
+`n8n/n8n-security-review.json` is an importable workflow that runs the same controls, scoring and
+report on a schedule, on the instance it audits. It adds the history: each run is appended to
+`history.json` in a SharePoint folder, the report gains an *Evolution across runs* section (open
+findings per run, score, change since the previous run), and the report is emailed.
+
+```
+Monday 06:00 ─► collect (n8n API, Azure ARM, probes, SharePoint history) ─► analyze ─► AI review ─► score
+             ─► report ─┬─► SharePoint: report-<date>.html, <date>-findings.xlsx, history.json
+                        └─► Outlook: email with the report attached
+```
+
+The analysis runs in Code nodes built from `n8n/src/*.js`, a port of the Python analyzer.
+`tests/test_n8n_workflow.py` holds the two editions to the same result on identical input: same
+envelopes, findings, scores and AI prompts, and a byte-identical report.
+
+**Set up**
+
+1. Import `n8n/n8n-security-review.json` (*Workflows → Import from file*).
+2. Fill in the **Config** node: client name, instance id and public URL, recipients, the Azure
+   container apps, the Azure OpenAI deployment name, internal domains to redact.
+3. Create the credentials and select them in the nodes:
+
+   | Credential | Nodes | Needs |
+   |---|---|---|
+   | n8n API | *List …*, *Security audit* | API key of the owner or an admin, with the audit scope |
+   | OAuth2 API, grant type *Client Credentials*, token URL `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token`, scope `https://management.azure.com/.default` | *ARM main app*, *ARM worker app* | a service principal with **Reader** on the container apps |
+   | Azure OpenAI (API key or Entra ID), which holds the endpoint and API version | *Azure OpenAI (AI review)*, *Azure OpenAI (AI summary)* | a chat deployment supporting JSON mode |
+   | Microsoft SharePoint OAuth2 | *Download …*, *Upload …* | read/write on the review folder |
+   | Microsoft Outlook OAuth2 | *Email report* | send mail |
+
+4. In SharePoint, create the review folder and upload a `history.json` containing `[]` (and, for
+   accepted risks, an `exceptions.json` in the format of `--exceptions`). Select the site, the
+   folder and the file in *Download history* and *Download exceptions*, and the site and folder in
+   the three *Upload* nodes.
+5. Not on Azure: leave the ARM credential empty (or `azure.subscriptionId` empty). The Azure part is
+   then skipped and the 42 environment-dependent controls are reported as not assessed. Once a
+   credential is set, an Azure error (a missing Reader role, a wrong app name) stops the run
+   instead of silently dropping those controls. No AI: set `ai.enabled` to false.
+6. Activate the workflow.
+
+Worth knowing:
+
+- **Execution data is not saved.** It would hold every workflow definition and variable of the
+  instance, secrets included. To debug a failed run, enable saving in the workflow settings for that
+  run only.
+- A history file that cannot be read is never overwritten: the report says so and the run is not
+  recorded, so a transient SharePoint error cannot erase the history.
+- The AI review runs on n8n's Basic LLM Chain and Azure OpenAI Chat Model nodes, in JSON mode.
+  Unlike the CLI's strict schema, JSON mode does not stop the model from naming a rule it was not
+  offered; such answers are discarded and counted, as in the CLI, and a failed or malformed answer
+  leaves that node's AI-only controls not assessed.
+- Probes run from inside the instance's network (`vantage: internal`); exposure is judged from the
+  Azure ingress configuration.
+- The spreadsheet has one sheet, with the scope in a column, where the CLI writes two.
+- After changing `n8n/src/*.js`, the catalog, the policy or the report styles, rebuild the file:
+  `python n8n/build.py` (a test fails while it is stale).
+
 ## Tests
 
 ```bash
-pip install pytest
+pip install -r requirements-dev.txt
 python -m pytest
 ```
 

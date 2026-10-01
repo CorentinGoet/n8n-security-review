@@ -1,0 +1,2 @@
+pytest
+mini-racer   # runs the n8n edition's JavaScript for tests/test_n8n_workflow.py (skipped if absent)

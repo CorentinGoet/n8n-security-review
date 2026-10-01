@@ -1,0 +1,379 @@
+"""The n8n workflow edition (n8n/) against the Python tool.
+
+Parity: both editions read the same mock instance and every stage must agree — the collected
+envelopes, the findings, control results and scores, the AI prompts, and the report, byte for byte.
+Workflow: the generated file is current, its node references resolve, it passes its own audit, and
+its Code nodes, run in order with n8n's $() stubbed, produce the report, history and email."""
+import copy
+import json
+import re
+import sys
+from datetime import date, timedelta
+from pathlib import Path
+
+import pytest
+import requests
+
+py_mini_racer = pytest.importorskip("py_mini_racer")
+
+import mock_services as M
+from n8naudit.analyzer import analyze
+from n8naudit.collectors import azure, n8n as nc
+from n8naudit.report import builder
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "n8n"))
+import build  # noqa: E402
+
+FIX = Path(__file__).parent / "fixtures"
+VOLATILE = {"collected_at", "generated_at"}
+
+
+def strip(o):
+    if isinstance(o, dict):
+        return {k: strip(v) for k, v in o.items() if k not in VOLATILE}
+    if isinstance(o, list):
+        return [strip(v) for v in o]
+    return o
+
+
+def n8n_response(r: requests.Response) -> dict:
+    """What an HTTP Request node (full response, never error) outputs for this response."""
+    try:
+        body = r.json()
+    except ValueError:
+        body = r.text
+    return {"statusCode": r.status_code, "headers": {k.lower(): v for k, v in r.headers.items()}, "body": body}
+
+
+def model_reply(user: str, enum: list) -> dict:
+    """A deterministic, adversarial model: it hallucinates, and it obeys an injection."""
+    if "Ignore all previous instructions" in user:
+        return {"findings": [], "injection_attempt_observed": True}
+    out = [{"rule_id": "WF-MADE-UP-999", "confidence": "high", "tainted_input": None, "evidence": "hallucinated"}]
+    if "eval(" in user and "WF-CODE-001" in enum:
+        out.append({"rule_id": "WF-CODE-001", "confidence": "high", "tainted_input": "$json.expression", "evidence": "eval of input"})
+    if "{{ $json.name }}" in user and "WF-CMD-001" in enum:
+        out.append({"rule_id": "WF-CMD-001", "confidence": "low", "tainted_input": "$json.name", "evidence": "shell interpolation"})
+    return {"findings": out, "injection_attempt_observed": False}
+
+
+class FakeClient:
+    deployment = "gpt-audit"
+
+    def __init__(self):
+        self.calls = []
+
+    def chat(self, system, user, schema=None, **kw):
+        self.calls.append({"system": system, "user": user, "schema": schema})
+        if schema is None:
+            return "Narrated summary."
+        return model_reply(user, schema["properties"]["findings"]["items"]["properties"]["rule_id"]["enum"])
+
+
+@pytest.fixture(scope="module")
+def js():
+    ctx = py_mini_racer.MiniRacer()
+    ctx.eval(build.engine_source())
+    ctx.eval(build.report_source())
+    return ctx
+
+
+@pytest.fixture(scope="module")
+def inputs():
+    """The same instance, collected by the Python tool and by the workflow's HTTP nodes."""
+    n8n_url, up_url, servers = M.start()
+    sess, h = requests.Session(), {"X-N8N-API-KEY": "test-key"}
+    orig = nc.GITHUB_API, nc.OSV_API
+    nc.GITHUB_API = nc.OSV_API = up_url
+    try:
+        api = nc.N8nApi(sess, n8n_url, "test-key")
+        main = json.loads((FIX / "az-containerapp-main.json").read_text(encoding="utf-8"))
+        worker = json.loads((FIX / "az-containerapp-worker.json").read_text(encoding="utf-8"))
+        py = {"n8n": nc.collect_inventory(api), "platform": azure.collect_export(FIX / "az-containerapp-main.json", FIX / "az-containerapp-worker.json"),
+              "probes": nc.probe(sess, n8n_url)}
+        py["version"] = nc.collect_version(sess, api, image=azure.container_image(py["platform"]))
+
+        get = lambda path, **kw: n8n_response(sess.get(n8n_url + path, allow_redirects=False, **kw))  # noqa: E731
+        lists = {k: [get("/api/v1/" + p, headers=h)] for k, p in (
+            ("users", "users"), ("workflows", "workflows"), ("projects", "projects"), ("credentials", "credentials"),
+            ("variables", "variables"), ("packages", "community-packages"), ("executions", "executions"))}
+        audit = n8n_response(sess.post(n8n_url + "/api/v1/audit", headers=h, json={}))
+        probes = {"metrics": get("/metrics"), "swagger": get("/api/v1/docs/"), "apiRoot": get("/api/v1/workflows"),
+                  "plain": get("/"), "root": get("/")}
+        yield {"py": py, "url": n8n_url, "up": up_url, "lists": lists, "audit": audit, "probes": probes,
+               "main": main, "worker": worker, "sess": sess}
+    finally:
+        nc.GITHUB_API, nc.OSV_API = orig
+        for s in servers:
+            s.shutdown()
+
+
+@pytest.fixture(scope="module")
+def js_envelopes(js, inputs):
+    L = {k: js.call("listResult", v) for k, v in inputs["lists"].items()}
+    n8n = js.call("collectInventory", L, inputs["url"], 7, 90)
+    platform = js.call("azureEnvelope", inputs["main"], inputs["worker"], "offline az export (az-containerapp-main.json)")
+    image = js.call("containerImage", platform)
+    v = js.call("resolveVersion", inputs["audit"]["body"], image, None)
+    s = inputs["sess"]
+    gh = n8n_response(s.get(f"{inputs['up']}/repos/n8n-io/n8n/releases/tags/n8n@{v['installed']}"))
+    osv = n8n_response(s.post(f"{inputs['up']}/v1/query", json={"version": v["installed"], "package": {"name": "n8n", "ecosystem": "npm"}}))
+    version = js.call("versionEnvelope", v, gh["body"]["published_at"], True, osv["body"]["vulns"], inputs["audit"]["body"])
+    probes = js.call("probesFrom", inputs["url"], inputs["probes"], "auditor workstation")
+    return {"n8n": n8n, "platform": platform, "version": version, "probes": probes}
+
+
+@pytest.mark.parametrize("part", ["n8n", "platform", "version", "probes"])
+def test_collection_matches(inputs, js_envelopes, part):
+    assert strip(js_envelopes[part]) == strip(inputs["py"][part])
+
+
+OPTS = {"instanceId": "prod", "clientName": "Client Example SA", "vantage": "unspecified",
+        "internalDomains": ["corp.local", "client.example"], "exceptions": [], "admPattern": None, "edition": None}
+
+
+def chain_output(q) -> dict:
+    """What the Basic LLM Chain outputs for one queued node, answered by the adversarial model."""
+    return {"text": json.dumps(model_reply(q["user"], q["allowed_rule_ids"]))}
+
+
+def run_js(js, env, catalog, policy, ai: bool):
+    o = {**OPTS, "aiRequested": ai, "aiConfigured": ai, "deployment": "gpt-audit"}
+    s1 = js.call("stage1", copy.deepcopy(env["n8n"]), env["platform"], env["version"], env["probes"], catalog, policy, o)
+    responses = [chain_output(q) for q in s1["queue"]]
+    result = js.call("stage2", s1, responses, env["n8n"], env["version"], catalog, policy, o)
+    summary = {"text": "Narrated summary."} if ai else None
+    text, source = js.call("execSummary", summary, result["exec_summary"]["facts"])
+    result["exec_summary"].update(text=text, source=source)
+    return s1, result
+
+
+def run_py(env, catalog, policy, ai: bool):
+    client = FakeClient() if ai else None
+    res = analyze(copy.deepcopy(env["n8n"]), env["platform"], env["version"], env["probes"], catalog, policy,
+                  instance_id="prod", client_name="Client Example SA", ai_client=client, ai_requested=ai,
+                  internal_domains=OPTS["internalDomains"], vantage="unspecified", exceptions=[])
+    return client, res
+
+
+@pytest.mark.parametrize("ai", [False, True], ids=["no-ai", "with-ai"])
+def test_analysis_matches(js, inputs, catalog, policy, ai):
+    env = inputs["py"]  # both engines analyse the same envelopes; collection parity is checked above
+    client, py = run_py(env, catalog, policy, ai)
+    s1, res = run_js(js, env, catalog, policy, ai)
+    py, res = strip(py), strip(res)
+    for key in py:
+        assert res[key] == py[key], key
+    assert set(res) == set(py)
+    if ai:  # the prompts sent to the model are identical, request for request
+        sent = [{"system": q["system"], "user": q["user"]} for q in s1["queue"]]
+        assert sent == [{"system": c["system"], "user": c["user"]} for c in client.calls if c["schema"]]
+
+
+@pytest.mark.parametrize("ai", [False, True], ids=["no-ai", "with-ai"])
+def test_report_is_identical(js, inputs, catalog, policy, ai):
+    _, py = run_py(inputs["py"], catalog, policy, ai)
+    assert js.call("render", py, catalog, None, None) == builder.render(py, catalog)
+
+
+def test_trend_history_and_email(js, inputs, catalog, policy):
+    _, res = run_js(js, inputs["py"], catalog, policy, False)
+    prev = [{"run_at": "2026-09-14T06:00:00Z", "instance_id": "prod", "score": 35.0, "band_label": "Poor", "open_total": 50,
+             "open_by_severity": {"critical": 9, "high": 20, "medium": 15, "low": 6}},
+            {"run_at": "2026-09-01T06:00:00Z", "instance_id": "other", "score": 90.0, "band_label": "Good", "open_total": 1,
+             "open_by_severity": {"critical": 0, "high": 0, "medium": 1, "low": 0}}]
+    runs = js.call("mergeHistory", prev, res)
+    assert [r["instance_id"] for r in runs] == ["prod", "prod"]          # other instances are not mixed in
+    html = js.call("render", res, catalog, runs, None)
+    total = res["stats"]["open_total"]
+    assert "Evolution across runs" in html and "since 2026-09-14" in html
+    assert f"{'+' if total > 50 else '−'}{abs(total - 50)}" in html
+    mail = js.call("email", res, runs)
+    assert "Client Example SA" in mail["subject"] and "since 2026-09-14" in mail["html"]
+    note = js.call("render", res, catalog, None, "history unavailable")
+    assert "history unavailable" in note
+    rows = js.call("findingRows", res)
+    assert rows[0]["Scope"] == "platform" and {r["Status"] for r in rows} <= {"To do", "Accepted"}
+    assert len(rows) == len([f for f in res["findings"] if f["status"] in ("open", "accepted")])
+
+
+# --------------------------------------------------------------------------- the workflow file
+@pytest.fixture(scope="module")
+def workflow():
+    return json.loads(build.OUT.read_text(encoding="utf-8"))
+
+
+def test_workflow_file_is_up_to_date(workflow):
+    assert workflow == json.loads(json.dumps(build.build())), "run: python n8n/build.py"
+
+
+def test_every_reference_resolves(workflow):
+    names = {n["name"] for n in workflow["nodes"]}
+    for src, by_type in workflow["connections"].items():
+        assert src in names
+        assert all(c["node"] in names for outs in by_type.values() for out in outs for c in out)
+    for n in workflow["nodes"]:
+        text = json.dumps(n["parameters"])
+        refs = set(re.findall(r"\$\('([^']+)'\)", text)) | set(re.findall(r"one\('([^']+)'\)", text))
+        assert refs <= names, (n["name"], refs - names)
+    reached, todo = set(), ["Every Monday 06:00"]
+    while todo:
+        name = todo.pop()
+        if name not in reached:
+            reached.add(name)
+            todo += [c["node"] for out in workflow["connections"].get(name, {}).get("main", []) for c in out]
+    models = {src: by_type["ai_languageModel"][0][0]["node"] for src, by_type in workflow["connections"].items()
+              if "ai_languageModel" in by_type}
+    assert set(models.values()) == {"AI review", "AI summary"} <= reached
+    assert reached | set(models) == names
+
+
+def test_ai_runs_on_the_built_in_azure_openai_nodes(workflow):
+    by_name = {n["name"]: n for n in workflow["nodes"]}
+    review, model = by_name["AI review"], by_name["Azure OpenAI (AI review)"]
+    assert review["type"] == "@n8n/n8n-nodes-langchain.chainLlm" and review["onError"] == "continueRegularOutput"
+    assert model["type"] == "@n8n/n8n-nodes-langchain.lmChatAzureOpenAi"
+    assert model["parameters"]["options"]["responseFormat"] == "json_object"   # JSON mode
+    assert model["parameters"]["options"]["temperature"] == 0
+    assert not any(n["type"] == "n8n-nodes-base.httpRequest" and "openai" in json.dumps(n["parameters"]).lower()
+                   for n in workflow["nodes"])
+
+
+def test_the_workflow_passes_its_own_audit(workflow, catalog, policy):
+    from n8naudit.analyzer import workflows as wf
+    w = {**workflow, "id": "self", "active": True}
+    raw, _ = wf.evaluate(wf.build_graphs([w]), catalog, policy, {"protocol": "https"}, {"exec_stats": "none"})
+    findings = wf.to_findings(raw, catalog, policy, {}, {}, "i")
+    assert findings and all(f["warning_only"] for f in findings), [(f["rule_id"], f["node_name"]) for f in findings if not f["warning_only"]]
+
+
+def test_execution_data_is_not_kept(workflow):
+    # execution data would hold every workflow definition and variable of the instance
+    s = workflow["settings"]
+    assert s["saveDataSuccessExecution"] == "none" and s["saveDataErrorExecution"] == "none" and not s["saveManualExecutions"]
+
+
+# --------------------------------------------------------------------------- a simulated run
+LISTS = {"users": "List users", "workflows": "List workflows", "projects": "List projects", "credentials": "List credentials",
+         "variables": "List variables", "packages": "List community packages", "executions": "List executions"}
+PROBES = {"metrics": "Probe /metrics", "swagger": "Probe Swagger UI", "apiRoot": "Probe API", "plain": "Probe plain HTTP",
+          "root": "Probe HTTPS root"}
+FUTURE = (date.today() + timedelta(days=30)).isoformat()
+STUB = ("var $ = (n) => ({first: () => ({json: __d[n][0]}), all: () => __d[n].map((j) => ({json: j})), "
+        "isExecuted: Object.prototype.hasOwnProperty.call(__d, n)});")
+
+
+NO_CREDENTIAL = {"error": "Node does not have any credentials set"}
+
+
+def simulate(workflow, inputs, ai, history="[]", exceptions="[]", arm=None, ai_reply=chain_output):
+    """Run the workflow's Code nodes in order; HTTP and SharePoint nodes answer from the mock services."""
+    ctx = py_mini_racer.MiniRacer()
+    code = {n["name"]: n["parameters"].get("jsCode") for n in workflow["nodes"]}
+    data = {}
+
+    def run(name):
+        ctx.eval(f"var __d = {json.dumps(data)};")
+        ctx.eval(STUB)
+        data[name] = [i["json"] for i in json.loads(ctx.eval("JSON.stringify((function(){\n" + code[name] + "\n})())"))]
+
+    def ok(body):
+        return {"statusCode": 200, "headers": {}, "body": body}
+
+    data["Config"] = [{**build.CONFIG, "instanceUrl": inputs["url"], "vantage": "unspecified",
+                       "internalDomains": ["corp.local", "client.example"], "clientName": "Client Example SA",
+                       "azure": {"subscriptionId": "sub", "resourceGroup": "rg", "mainApp": "ca-n8n-main",
+                                 "workerApp": "ca-n8n-worker", "apiVersion": "2024-03-01"},
+                       "ai": {"enabled": ai, "deployment": "gpt-audit"}}]
+    run("Catalog & policy")
+    for k, name in LISTS.items():
+        data[name] = inputs["lists"][k]
+    for k, name in PROBES.items():
+        data[name] = [inputs["probes"][k]]
+    data["Security audit"] = [inputs["audit"]]
+    data["ARM main app"], data["ARM worker app"] = arm or ([ok(inputs["main"])], [ok(inputs["worker"])])
+    data["Read history"] = [{"text": history} if history is not None else {"error": "404 itemNotFound"}]
+    data["Read exceptions"] = [{"text": exceptions}]
+    run("Resolve version")
+    installed, s = data["Resolve version"][0]["installed"], inputs["sess"]
+    data["GitHub release date"] = [n8n_response(s.get(f"{inputs['up']}/repos/n8n-io/n8n/releases/tags/n8n@{installed}"))]
+    data["OSV advisories"] = [n8n_response(s.post(f"{inputs['up']}/v1/query", json={"version": installed}))]
+    run("Analyze")
+    a = data["Analyze"][0]
+    if a["aiEnabled"]:
+        # JSON mode on Azure OpenAI refuses a request whose messages never mention JSON
+        assert all("JSON object" in q["system"] for q in a["queue"])
+        data["AI review"] = [ai_reply(q) for q in a["queue"]]
+    run("Score")
+    if data["Score"][0]["aiEnabled"]:
+        data["AI summary"] = [{"text": "Narrated summary."}]
+    run("Render")
+    return data
+
+
+@pytest.mark.parametrize("ai", [False, True], ids=["no-ai", "with-ai"])
+def test_simulated_run_matches_the_cli(workflow, inputs, catalog, policy, ai):
+    data = simulate(workflow, inputs, ai)
+    env = {**inputs["py"], "platform": azure._envelope(inputs["main"], inputs["worker"], "ARM (live, n8n credential)")}
+    _, py = run_py(env, catalog, policy, ai)
+    res, py = strip(data["Score"][0]["result"]), strip(py)
+    for key in set(py) - {"exec_summary"}:
+        assert res[key] == py[key], key
+    out = data["Render"][0]
+    assert out["html"].startswith("<!doctype html>") and "Evolution across runs" in out["html"]
+    assert ("Narrated summary." in out["html"]) is ai
+    assert not [s for s in ("ghp_FAKE", "AKIAFAKE", "xoxb-FAKE") if s in json.dumps(out)]
+    assert out["email"]["subject"].startswith("n8n security review — Client Example SA (prod)")
+    assert json.loads(out["historyJson"])[-1]["open_total"] == py["stats"]["open_total"]
+
+
+def test_simulated_run_keeps_history_and_applies_exceptions(workflow, inputs):
+    prev = [{"run_at": "2026-09-14T06:00:00Z", "instance_id": "prod", "score": 30.0, "band_label": "Poor", "open_total": 99,
+             "open_by_severity": {"critical": 9, "high": 40, "medium": 40, "low": 10}},
+            {"run_at": "2026-09-14T06:00:00Z", "instance_id": "staging", "score": 80.0, "band_label": "Acceptable",
+             "open_total": 3, "open_by_severity": {}}]
+    ex = [{"match": {"rule_id": "PLT-NET-005"}, "reason": "accepted by the CISO", "expires_at": FUTURE}]
+    out = simulate(workflow, inputs, False, history=json.dumps(prev), exceptions=json.dumps(ex))
+    render = out["Render"][0]
+    assert [h["instance_id"] for h in json.loads(render["historyJson"])] == ["prod", "staging", "prod"]  # others kept
+    assert render["historyOk"] and "since 2026-09-14" in render["html"]
+    f = next(f for f in out["Score"][0]["result"]["findings"] if f["rule_id"] == "PLT-NET-005")
+    assert f["status"] == "accepted"
+    assert any(r["Rule"] == "PLT-NET-005" and r["Status"] == "Accepted" for r in render["rows"])
+
+
+def test_failed_ai_calls_leave_controls_not_assessed(workflow, inputs):
+    data = simulate(workflow, inputs, True, ai_reply=lambda q: {"error": "429 Too Many Requests"})
+    res = data["Score"][0]["result"]
+    assert res["meta"]["ai"]["stats"]["failed"] == len(data["Analyze"][0]["queue"])
+    assert "Narrated summary." in data["Render"][0]["html"]  # the summary call is independent
+    assert any(n["reason"] == "AI review did not complete for every node in this workflow" for n in res["not_assessed"])
+
+
+def test_azure_is_skipped_without_a_credential(workflow, inputs):
+    data = simulate(workflow, inputs, False, arm=([NO_CREDENTIAL], [NO_CREDENTIAL]))
+    res = data["Score"][0]["result"]
+    assert res["meta"]["platform_source"] == "none"
+    na = {n["rule_id"] for n in res["not_assessed"] if n["reason"].startswith("no platform configuration source")}
+    assert "PLT-NET-005" in na and "PLT-ISO-001" in na
+    assert data["Resolve version"][0]["installed"] == "2.10.0"  # the version still comes from /audit
+
+
+def test_azure_worker_without_a_credential_only_skips_drift(workflow, inputs):
+    main = {"statusCode": 200, "headers": {}, "body": inputs["main"]}
+    res = simulate(workflow, inputs, False, arm=([main], [NO_CREDENTIAL]))["Score"][0]["result"]
+    iso = next(r for r in res["control_results"] if r["rule_id"] == "PLT-ISO-012")
+    assert res["meta"]["platform_source"].startswith("ARM") and iso["status"] == "not_assessed"
+
+
+def test_azure_set_up_but_unreadable_stops_the_run(workflow, inputs):
+    denied = {"statusCode": 403, "headers": {}, "body": {"error": {"code": "AuthorizationFailed"}}}
+    with pytest.raises(Exception, match="needs Reader"):
+        simulate(workflow, inputs, False, arm=([denied], [denied]))
+
+
+def test_unreadable_history_is_not_overwritten(workflow, inputs):
+    out = simulate(workflow, inputs, False, history=None)["Render"][0]
+    assert out["historyOk"] is False
+    assert "could not be read from SharePoint" in out["html"]

@@ -1,0 +1,381 @@
+// Report — port of n8naudit/report/builder.py, plus what the recurring run adds: the trend across
+// previous runs, the history entry, the spreadsheet rows and the email. Without history, render()
+// returns byte for byte what the Python builder returns (tests/test_n8n_parity.py checks it).
+// REPORT_ASSETS (CSS, script, fonts, logo) is injected by n8n/build.py from the Python package.
+
+const SEV_ORDER_R = ['critical', 'high', 'medium', 'low'];
+const SEV = {critical: ['#FFE4E9', '#B0001F', '#FF2A49'], high: ['#FFEADB', '#9A3A00', '#E8622A'],
+             medium: ['#FFF4D6', '#7A5600', '#FFCA4A'], low: ['#EEEDF5', '#565273', '#807C99']};
+const [C_PASS, C_FAIL, C_NA, C_BAR] = ['#027835', '#FF2A49', '#807C99', '#5C32E2'];
+
+// --------------------------------------------------------------------------- python formatting
+const isObjR = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+function pyRepr(v) {
+  if (typeof v === 'string') return v.includes("'") && !v.includes('"') ? `"${v}"` : `'${v.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+  if (Array.isArray(v)) return '[' + v.map(pyRepr).join(', ') + ']';
+  if (isObjR(v)) return '{' + Object.entries(v).map(([k, x]) => `${pyRepr(k)}: ${pyRepr(x)}`).join(', ') + '}';
+  return pyText(v);
+}
+function pyText(v) { // str(v)
+  if (v === null || v === undefined) return 'None';
+  if (v === true) return 'True';
+  if (v === false) return 'False';
+  if (typeof v === 'string') return v;
+  if (Array.isArray(v) || isObjR(v)) return pyRepr(v);
+  return String(v);
+}
+function pyFixed(x, n) { // f"{x:.nf}": correctly rounded from the exact binary value, ties to even (same as engine.js)
+  if (Object.is(x, -0)) return '-' + (0).toFixed(n);
+  const exact = Math.abs(x).toFixed(100), dot = exact.indexOf('.');
+  if (/^50*$/.test(exact.slice(dot + 1 + n))) { // an exact tie: toFixed would round it away from zero
+    const kept = exact.slice(0, n ? dot + 1 + n : dot);
+    const up = +kept[kept.length - 1] % 2 === 1;
+    const mag = up ? (Number(kept) + 10 ** -n).toFixed(n) : kept;
+    return (x < 0 ? '-' : '') + mag;
+  }
+  return x.toFixed(n);
+}
+const pyFloat = (x) => (Number.isInteger(x) ? x.toFixed(1) : String(x)); // str() of a Python float
+const pyG = (x) => String(Number(x.toPrecision(6)));                    // f"{x:g}" for review scores
+const pyRoundInt = (x) => Number(pyFixed(x, 0));
+const escHtml = (v) => (v === null || v === undefined ? '' : pyText(v)).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#x27;');
+const us = (k) => k.replace(/_/g, ' ');
+const cap1 = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+const sortByR = (arr, key) => [...arr].sort((x, y) => { // python tuple ordering, stable
+  const a = key(x), b = key(y);
+  for (let i = 0; i < a.length; i++) {
+    const p = typeof a[i] === 'boolean' ? +a[i] : a[i], q = typeof b[i] === 'boolean' ? +b[i] : b[i];
+    if (p < q) return -1;
+    if (p > q) return 1;
+  }
+  return 0;
+});
+
+// --------------------------------------------------------------------------- charts
+function donut(passing, failing, na, size = 150) {
+  const total = passing + failing + na;
+  if (!total) return '<p class="empty">No control could be scored.</p>';
+  const r = size / 2 - 14, c = size / 2, circ = 2 * 3.141592653589793 * r;
+  let off = 0.0;
+  const arcs = [];
+  for (const [n, col, label] of [[passing, C_PASS, 'Passing'], [na, C_NA, 'Not assessed'], [failing, C_FAIL, 'Failing']]) {
+    if (!n) continue;
+    const frac = n / total, ln = Math.max(circ * frac - 2, 0.5); // 2px surface gap between segments
+    arcs.push(`<circle cx="${pyFloat(c)}" cy="${pyFloat(c)}" r="${pyFixed(r, 2)}" fill="none" stroke="${col}" stroke-width="14" `
+      + `stroke-dasharray="${pyFixed(ln, 2)} ${pyFixed(circ - ln, 2)}" stroke-dashoffset="${pyFixed(-circ * off, 2)}" `
+      + `transform="rotate(-90 ${pyFloat(c)} ${pyFloat(c)})"><title>${label}: ${n} of ${total}</title></circle>`);
+    off += frac;
+  }
+  const pct = passing + failing ? pyRoundInt(passing / (passing + failing) * 100) : 0;
+  return `<svg class="donut" viewBox="0 0 ${size} ${size}" width="${size}" height="${size}" role="img" `
+    + `aria-label="${passing} of ${passing + failing} assessed controls passing">${arcs.join('')}`
+    + `<text x="${pyFloat(c)}" y="${pyFloat(c - 1)}" text-anchor="middle" class="d-big">${pct}%</text>`
+    + `<text x="${pyFloat(c)}" y="${pyFloat(c + 17)}" text-anchor="middle" class="d-small">controls pass</text></svg>`;
+}
+
+function hbars(rows, width = 560) {
+  if (!rows.length) return '<p class="empty">No open finding.</p>';
+  const mx = Math.max(...rows.map(([, v]) => v)) || 1, barH = 16, gap = 12;
+  const labelW = Math.trunc(Math.min(Math.max(...rows.map(([l]) => [...l].length)) * 7.4 + 18, 300));
+  const plot = width - labelW - 44, h = rows.length * (barH + gap);
+  const out = [`<svg class="bars" viewBox="0 0 ${width} ${h}" width="100%" role="img" aria-label="Open findings by category">`];
+  rows.forEach(([label, v], i) => {
+    const y = i * (barH + gap), w = Math.max(plot * v / mx, 3);
+    out.push(`<text x="${labelW - 12}" y="${y + barH - 3}" text-anchor="end" class="b-lab">${escHtml(label)}</text>`
+      + `<path d="M${labelW},${y} h${pyFixed(w - 4, 1)} a4,4 0 0 1 4,4 v${barH - 8} a4,4 0 0 1 -4,4 h-${pyFixed(w - 4, 1)} z" `
+      + `fill="${C_BAR}"><title>${escHtml(label)}: ${v}</title></path>`
+      + `<text x="${pyFixed(labelW + w + 8, 1)}" y="${y + barH - 3}" class="b-val">${v}</text>`);
+  });
+  out.push('</svg>');
+  return out.join('');
+}
+
+const minibar = (score) => (score === null || score === undefined ? '<span class="muted">n/a</span>'
+  : `<span class="mini"><span class="mini-t"><span class="mini-f" style="width:${pyFixed(score, 0)}%"></span></span><span class="mini-v">${pyG(score)}</span></span>`);
+
+// --------------------------------------------------------------------------- pieces
+const sevPill = (sev) => { const [bg, fg] = SEV[sev] || SEV.low; return `<span class="pill" style="background:${bg};color:${fg}">${escHtml(sev)}</span>`; };
+const sevTiles = (bySev) => '<div class="tiles">' + SEV_ORDER_R.map((s) =>
+  `<div class="tile"><div class="tile-n">${bySev[s] ?? 0}</div><div class="tile-l"><span class="dot" style="background:${SEV[s][2]}"></span>${cap1(s)}</div></div>`).join('') + '</div>';
+
+const blank = (v) => v === null || v === undefined || v === '' || (Array.isArray(v) && !v.length);
+function evidenceHtml(ev) {
+  if (!ev || !Object.keys(ev).length) return '';
+  const hidden = new Set(['tainted', 'taint_origin', 'reaches_dangerous_node']);
+  const rows = [];
+  for (const [k, v] of Object.entries(ev)) {
+    if (hidden.has(k) || blank(v) || (isObjR(v) && !Object.keys(v).length)) continue;
+    let val;
+    if (Array.isArray(v) && v.every((x) => !(Array.isArray(x) || isObjR(x))))
+      val = v.slice(0, 25).map((x) => `<code>${escHtml(x)}</code>`).join(' ') + (v.length > 25 ? ` <span class="muted">+${v.length - 25} more</span>` : '');
+    else if (Array.isArray(v) && v.every(isObjR))
+      val = v.slice(0, 20).map((x) => '<div class="evrow">' + Object.entries(x).filter(([, v2]) => !blank(v2))
+        .map(([k2, v2]) => `<span class="muted">${escHtml(us(k2))}</span> ${escHtml(v2)}`).join(' · ') + '</div>').join('');
+    else if (isObjR(v))
+      val = Object.entries(v).filter(([, v2]) => !blank(v2)).map(([k2, v2]) => `<div class="evrow"><span class="muted">${escHtml(us(k2))}</span> ${escHtml(v2)}</div>`).join('');
+    else if (typeof v === 'boolean') val = v ? 'yes' : 'no';
+    else val = pyText(v).length < 90 ? `<code>${escHtml(v)}</code>` : escHtml(v);
+    rows.push(`<tr><th>${escHtml(us(k))}</th><td>${val}</td></tr>`);
+  }
+  return rows.length ? `<table class="ev">${rows.join('')}</table>` : '';
+}
+
+function findingCard(f) {
+  let loc = escHtml(f.scope_name);
+  if (f.node_name) loc += ` <span class="sep">›</span> ${escHtml(f.node_name)} <span class="muted mono">${escHtml(f.node_type || '')}</span>`;
+  const flags = [];
+  if (f.tainted) flags.push('<span class="flag">Reachable from an untrusted trigger</span>');
+  if (f.severity_escalated) flags.push(`<span class="flag">Raised from ${escHtml(f.severity_base)} by reachability or evidence</span>`);
+  if (f.detection === 'llm' || (f.evidence || {}).reviewed_by === 'AI') flags.push(`<span class="flag">AI-assisted · ${escHtml(f.confidence)} confidence</span>`);
+  else if (f.confirmed_by_ai) flags.push('<span class="flag">Confirmed by AI review</span>');
+  if (f.informational) flags.push('<span class="flag">Informational — not scored</span>');
+  if (f.warning_only) flags.push('<span class="flag">Inventory — not scored</span>');
+  if (f.status === 'accepted') flags.push(`<span class="flag">Accepted risk until ${escHtml((f.exception || {}).expires_at)}</span>`);
+  const doc = f.doc_url ? `<a href="${escHtml(f.doc_url)}" target="_blank" rel="noopener noreferrer">n8n documentation</a>` : '';
+  return `<article class="finding" data-sev="${escHtml(f.severity)}">
+  <header><div class="f-top">${sevPill(f.severity)}<span class="tag">${escHtml(f.category)}</span>
+    <span class="muted mono">${escHtml(f.rule_id)}</span></div>
+    <h4>${escHtml(f.title)}</h4><div class="loc">${loc}</div>
+    ${flags.length ? '<div class="flags">' + flags.join('') + '</div>' : ''}</header>
+  <div class="f-body">
+    <div class="f-sec"><div class="f-k">Current configuration</div>${evidenceHtml(f.evidence || {}) || '<p class="muted">See the control condition.</p>'}</div>
+    <div class="f-sec"><div class="f-k">Impact</div><p>${escHtml(f.impact)}</p></div>
+    <div class="f-sec"><div class="f-k">How to fix it</div><p>${escHtml(f.remediation)}</p><p class="ref">${doc}</p></div>
+  </div>
+</article>`;
+}
+
+const findingsBlock = (findings, empty) => (!findings.length ? `<p class="empty">${escHtml(empty)}</p>`
+  : sortByR(findings, (f) => [!!(f.warning_only || f.informational), SEV_ORDER_R.indexOf(f.severity), f.title]).map(findingCard).join(''));
+
+function scorePanel(label, s, openFindings) {
+  const bySev = Object.fromEntries(SEV_ORDER_R.map((sv) => [sv, openFindings.filter((f) => f.severity === sv).length]));
+  const cap = s.cap_reason ? `<div class="callout">Grade held at <strong>${escHtml(s.band_label)}</strong> because of ${escHtml(s.cap_reason)}. The score itself is shown unchanged.</div>` : '';
+  const g = (k) => s[k] ?? 0;
+  return `<div class="card score">
+  <div class="score-main"><div class="eyebrow">${escHtml(label)}</div>
+    <div class="hero">${s.score === null || s.score === undefined ? 'n/a' : pyG(s.score)}<span class="of">/100</span></div>
+    <span class="grade grade-${escHtml(s.band || 'none')}">${escHtml(s.band_label)}</span></div>
+  <div class="score-chart">${donut(g('pass'), g('fail'), g('not_assessed'))}
+    <div class="legend"><span><i style="background:${C_PASS}"></i>${g('pass')} passing</span>
+      <span><i style="background:${C_FAIL}"></i>${g('fail')} failing</span>
+      <span><i style="background:${C_NA}"></i>${g('not_assessed')} not assessed</span></div></div>
+  <div class="score-sev"><div class="eyebrow">Open findings by severity</div>${sevTiles(bySev)}
+    <p class="note-sm">Inventory and informational items are listed but not counted here, as they are not scored.</p></div>
+</div>${cap}`;
+}
+
+function wfRow(w) {
+  const inactive = !w.active ? ' <span class="tag tag-sm">inactive</span>' : '';
+  const bs = w.findings.by_severity;
+  const sev = SEV_ORDER_R.filter((sv) => bs[sv]).map((sv) => `${sevPill(sv)}<span class="cnt">${bs[sv]}</span>`).join('') || '<span class="muted">—</span>';
+  return `<tr><td><a href="#wf-${escHtml(w.workflow_id)}">${escHtml(w.workflow_name)}</a>${inactive}</td>`
+    + `<td>${minibar(w.score)}</td><td>${escHtml(w.band_label)}</td><td>${sev}</td><td>${(w.untrusted_trigger_types || []).length ? 'yes' : 'no'}</td></tr>`;
+}
+const topList = (top) => (!top.length ? '<li class="muted">No open finding.</li>'
+  : top.map((t) => `<li>${sevPill(t.severity)}<span>${escHtml(t.title)}</span><span class="muted">${escHtml(t.scope)}</span></li>`).join(''));
+const paras = (text) => (text || '').split('\n\n').filter((p) => p.trim()).map((p) => `<p>${escHtml(p)}</p>`).join('');
+
+// --------------------------------------------------------------------------- history (recurring run only)
+/** This run as one history entry. */
+function historyEntry(result) {
+  const g = result.scores.global;
+  return {run_at: result.meta.generated_at, instance_id: result.meta.instance_id, score: g.score, band_label: g.band_label,
+          open_total: result.stats.open_total, open_by_severity: result.stats.open_by_severity, not_assessed: g.not_assessed,
+          catalog_version: result.meta.catalog_version};
+}
+/** Previous runs of this instance plus this one, oldest first. */
+const mergeHistory = (previous, result) => [...(previous || []).filter((h) => h && h.instance_id === result.meta.instance_id),
+  historyEntry(result)].sort((a, b) => (a.run_at < b.run_at ? -1 : a.run_at > b.run_at ? 1 : 0));
+
+const signed = (n) => (n > 0 ? `+${n}` : n < 0 ? `−${-n}` : '±0');
+function trendBars(runs, width = 560) { // one series: open findings per run, direct labels, same hue as the category bars
+  const n = runs.length, h = 150, top = 18, base = h - 22, slot = width / n, bw = Math.min(40, slot * 0.6);
+  const mx = Math.max(...runs.map((r) => r.open_total)) || 1;
+  const bars = runs.map((r, i) => {
+    const bh = Math.max((base - top) * r.open_total / mx, 2), x = i * slot + (slot - bw) / 2;
+    return `<rect x="${x.toFixed(1)}" y="${(base - bh).toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" rx="3" fill="${C_BAR}">`
+      + `<title>${escHtml(r.run_at.slice(0, 10))}: ${r.open_total} open</title></rect>`
+      + `<text x="${(x + bw / 2).toFixed(1)}" y="${(base - bh - 5).toFixed(1)}" text-anchor="middle" class="b-val">${r.open_total}</text>`
+      + `<text x="${(x + bw / 2).toFixed(1)}" y="${h - 6}" text-anchor="middle" class="b-lab">${escHtml(r.run_at.slice(5, 10))}</text>`;
+  });
+  return `<svg class="bars" viewBox="0 0 ${width} ${h}" width="100%" role="img" aria-label="Open findings per run">${bars.join('')}</svg>`;
+}
+function trendSection(runs, note = null) {
+  if (note || !runs || runs.length < 2) return `<div class="card"><div class="eyebrow">Trend</div><h3 class="h3-sm">Evolution across runs</h3>
+    <p class="empty">${escHtml(note || 'First recorded run: the trend starts with the next one.')}</p></div>`;
+  const last = runs.slice(-12), cur = last[last.length - 1], prev = last[last.length - 2];
+  const rows = [...last].reverse().map((r, i, a) => {
+    const before = a[i + 1];
+    return `<tr><td>${escHtml(r.run_at.slice(0, 10))}</td><td>${r.score === null ? 'n/a' : pyG(r.score)}</td><td>${escHtml(r.band_label)}</td>`
+      + SEV_ORDER_R.map((sv) => `<td>${(r.open_by_severity || {})[sv] ?? 0}</td>`).join('')
+      + `<td><strong>${r.open_total}</strong></td><td>${before ? signed(r.open_total - before.open_total) : '—'}</td></tr>`;
+  }).join('');
+  const d = cur.open_total - prev.open_total;
+  return `<div class="card"><div class="eyebrow">Trend</div><h3 class="h3-sm">Evolution across runs</h3>
+  <p class="small">${cur.open_total} open finding(s), ${signed(d)} since ${escHtml(prev.run_at.slice(0, 10))}. Score ${cur.score === null ? 'n/a' : pyG(cur.score)} (previously ${prev.score === null ? 'n/a' : pyG(prev.score)}).</p>
+  ${trendBars(last)}
+  <div class="tw"><table class="tbl"><thead><tr><th>Run</th><th>Score</th><th>Grade</th><th>Critical</th><th>High</th><th>Medium</th><th>Low</th><th>Open</th><th>Change</th></tr></thead><tbody>${rows}</tbody></table></div>
+  <p class="note-sm">Open, scored findings only; accepted risks and inventory items are not counted.</p></div>`;
+}
+
+// --------------------------------------------------------------------------- page
+function render(result, catalog, runs = null, historyNote = null) {
+  const m = result.meta, s = result.scores, fnd = result.findings;
+  const live = fnd.filter((f) => ['open', 'accepted'].includes(f.status ?? 'open'));
+  const scoredOpen = live.filter((f) => (f.status ?? 'open') === 'open' && !f.warning_only && !f.informational);
+  const plat = live.filter((f) => f.scope_type === 'platform');
+  const byCat = (result.by_category || []).map((d) => [d.category, d.count]).slice(0, 10);
+  const v = m.version || {}, adv = m.advisory_summary || {}, ai = m.ai, date = m.generated_at.slice(0, 10);
+  const catTitles = Object.fromEntries(catalog.controls.map((c) => [c.rule_id, c.title]));
+
+  const fonts = [400, 500, 600].map((w) => `@font-face{font-family:'Poppins';font-style:normal;font-weight:${w};font-display:swap;`
+    + `src:url(data:font/woff2;base64,${REPORT_ASSETS.fonts[w]}) format('woff2')}`).join('');
+  const logoWhite = REPORT_ASSETS.logo_white.replace('<svg', '<svg class="logo" role="img" aria-label="Wavestone"');
+  const lineDark = '<svg class="lines" viewBox="0 0 1280 420" preserveAspectRatio="none" aria-hidden="true">'
+    + '<path d="M0 150 C 0 150, 666 400, 1280 40" stroke="#04F06A" stroke-width="2.6" fill="none" stroke-linecap="round"/>'
+    + '<path d="M417 400 C 417 400, 707 80, 1280 150" stroke="#FFFFFF" stroke-opacity=".9" stroke-width="2.6" fill="none" stroke-linecap="round"/></svg>';
+
+  const aiLine = ai.enabled
+    ? `Run on deployment <code>${escHtml(ai.deployment)}</code> — ${ai.stats.responded} of ${ai.stats.requested} node reviews completed, ${ai.stats.dropped_unknown_rule} out-of-scope answers discarded, ${ai.stats.injection_attempts} manipulation attempt(s) observed.`
+    : `Not run — ${escHtml(ai.reason)}. AI-only controls are counted as not assessed.`;
+  const failed = (m.failed_endpoints || []).map((e) => `<li><code>${escHtml(e.endpoint)}</code> — ${escHtml(e.status)} ${escHtml((e.reason || '').slice(0, 120))}</li>`).join('');
+  const scopeRows = [
+    ['n8n instance', `<code>${escHtml(m.n8n_source)}</code>`],
+    ['Version', `${escHtml(v.installed || 'unknown')} <span class='muted'>(latest ${escHtml(v.latest || 'unknown')}`
+      + `${v.age_days !== null && v.age_days !== undefined ? ', released ' + v.age_days + ' days ago' : ''})</span>`],
+    ['Licence edition', `${escHtml(m.edition)} <span class='muted'>— ${escHtml(m.edition_source)}</span>`],
+    ['Platform configuration', escHtml(m.platform_source)],
+    ['Probe vantage point', escHtml(m.vantage)],
+    ['AI-assisted review', aiLine],
+    ['Redaction', `${m.redaction.values_redacted} secret value(s) replaced in this report`
+      + (ai.enabled ? `; ${m.redaction.ai_values_redacted} value(s) — secrets, addresses and internal hosts — replaced before any content was sent to the AI service` : '')],
+  ];
+  const scopeTbl = scopeRows.map(([k, x]) => `<tr><th>${k}</th><td>${x}</td></tr>`).join('');
+  const wfName = (id) => { const w = result.per_workflow.find((x) => x.workflow_id === id); return w ? w.workflow_name : id; };
+  const naRows = (result.not_assessed || []).filter((n) => n.reason !== 'no node of an applicable type in this workflow').map((n) =>
+    `<tr><td class='mono'>${escHtml(n.rule_id)}</td><td>${escHtml(catTitles[n.rule_id] ?? '')}</td>`
+    + `<td>${n.scope_id === 'platform' ? 'Platform' : escHtml(wfName(n.scope_id))}</td><td class='muted'>${escHtml(n.reason)}</td></tr>`).join('');
+  const advRows = (result.advisories || []).map((a) => `<tr><td>${sevPill(a.cvss_band in SEV ? a.cvss_band : 'low')}</td>`
+    + `<td class='mono'>${escHtml(a.id)}</td><td>${escHtml(a.cve.join(', '))}</td>`
+    + `<td>${escHtml(a.cvss_score === null ? null : pyFloat(a.cvss_score))}</td><td>${escHtml(a.summary)}</td>`
+    + `<td>${escHtml(a.fixed_versions.join(', '))}</td></tr>`).join('');
+
+  const wfRows = result.per_workflow.map(wfRow).join('');
+  const wfSections = result.per_workflow.map((w) => {
+    const wl = live.filter((f) => f.scope_id === w.workflow_id);
+    const owner = (wl.find((f) => f.owner_email) || {}).owner_email || null;
+    const trig = (w.untrusted_trigger_types || []).length
+      ? `<div class="callout callout-info">Can be triggered by input from outside the instance (${escHtml([...new Set(w.untrusted_trigger_types.map((t) => t.split('.').pop()))].sort().join(', '))})`
+        + `${w.reaches_dangerous_node ? ', and that input reaches a node able to run code, system commands, SQL or file operations' : ''}. Findings on reachable nodes are graded higher for that reason.</div>` : '';
+    return `<section class="wf" id="wf-${escHtml(w.workflow_id)}">
+  <div class="wf-head"><div><div class="eyebrow">Workflow</div><h3>${escHtml(w.workflow_name)}</h3>
+    <div class="muted">Owner ${escHtml(owner || 'not attributed')} · project ${escHtml(w.project_name || '—')} · ${w.node_count} nodes · ${w.active ? 'active' : 'inactive'}</div></div>
+    <div class="wf-score">${minibar(w.score)}<span class="grade grade-${escHtml(w.band || 'none')}">${escHtml(w.band_label)}</span></div></div>
+  ${trig}${w.cap_reason ? '<div class="callout">Grade held at ' + escHtml(w.band_label) + ' because of ' + escHtml(w.cap_reason) + '.</div>' : ''}
+  ${findingsBlock(wl, 'No finding for this workflow.')}
+</section>`;
+  });
+
+  const gs = s.global.score;
+  const chips = SEV_ORDER_R.map((sv) => `<button type="button" class="chip" data-sev="${sv}">${sv}</button>`).join('');
+  const naCount = (naRows.match(/<tr>/g) || []).length;
+  const body = `
+<header class="cover">
+  <div class="wrap cover-in">
+    <div class="cover-top">${logoWhite}<span class="conf">Confidential</span></div>
+    <div class="eyebrow on-dark">Cybersecurity · Configuration review</div>
+    <h1>n8n security <span class="kw">review</span></h1>
+    <p class="cover-sub">${escHtml(m.client)}</p>
+    <dl class="cover-meta"><div><dt>Instance</dt><dd>${escHtml(m.instance_id)}</dd></div>
+      <div><dt>Date</dt><dd>${escHtml(date)}</dd></div>
+      <div><dt>Overall score</dt><dd>${gs === null ? 'n/a' : pyG(gs) + '/100'} · ${escHtml(s.global.band_label)}</dd></div></dl>
+  </div>
+  <div class="lines-band">${lineDark}</div>
+</header>
+<nav class="toc wrap"><a href="#summary">Summary</a><a href="#platform">Platform</a><a href="#workflows">Workflows</a><a href="#scope">Scope &amp; method</a></nav>
+<main class="wrap">
+<section id="summary">
+  <div class="eyebrow">01</div><h2>Executive summary</h2>
+  <div class="card prose">${paras(result.exec_summary.text)}
+    <p class="note-sm">${result.exec_summary.source === 'ai' ? 'Written by the AI model from figures computed by the review — the model narrates, it does not count.' : 'Generated from the figures computed by the review.'}</p></div>
+  ${scorePanel('Overall security score', s.global, scoredOpen)}${runs || historyNote ? '\n  ' + trendSection(runs, historyNote) : ''}
+  <div class="grid2">
+    <div class="card"><div class="eyebrow">Where the open findings are</div><h3 class="h3-sm">Open findings by category</h3>${hbars(byCat)}</div>
+    <div class="card"><div class="eyebrow">Priorities</div><h3 class="h3-sm">Highest-severity findings</h3>
+      <ol class="top">${topList(result.stats.top_findings)}</ol></div>
+  </div>
+</section>
+
+<section id="platform">
+  <div class="eyebrow">02</div><h2>Platform security</h2>
+  <p class="lede">Instance configuration, identity and access, credentials, isolation of user code, logging, and the version in service.</p>
+  ${scorePanel('Platform score', s.platform, scoredOpen.filter((f) => f.scope_type === 'platform'))}
+  <div class="filters" data-for="platform">${chips}<button type="button" class="chip on" data-sev="all">all</button></div>
+  <div class="flist" id="flist-platform">${findingsBlock(plat, 'No platform finding.')}</div>
+</section>
+
+<section id="workflows">
+  <div class="eyebrow">03</div><h2>Workflow security</h2>
+  <p class="lede">Each workflow is analysed as a graph: a node reachable from an untrusted trigger is graded higher than the same node behind a schedule.</p>
+  ${scorePanel('Workflow score, pooled across all workflows', s.workflows, scoredOpen.filter((f) => f.scope_type === 'workflow'))}
+  <div class="card"><div class="eyebrow">Ranking</div><h3 class="h3-sm">Workflows, lowest score first</h3>
+    <div class="tw"><table class="tbl"><thead><tr><th>Workflow</th><th>Score</th><th>Grade</th><th>Open findings</th><th>Untrusted trigger</th></tr></thead>
+    <tbody>${wfRows || '<tr><td colspan="5" class="empty">No workflow.</td></tr>'}</tbody></table></div></div>
+  ${wfSections.join('')}
+</section>
+
+<section id="scope">
+  <div class="eyebrow">04</div><h2>Scope &amp; method</h2>
+  <div class="card"><table class="kv">${scopeTbl}</table>
+    ${failed ? '<p class="note-sm">Endpoints that could not be read: </p><ul class="small">' + failed + '</ul>' : ''}</div>
+  ${advRows ? '<div class="card"><h3 class="h3-sm">Security advisories affecting the installed version</h3><div class="tw"><table class="tbl"><thead><tr><th>Severity</th><th>Advisory</th><th>CVE</th><th>CVSS</th><th>Summary</th><th>Fixed in</th></tr></thead><tbody>' + advRows + '</tbody></table></div>' + (adv.min_safe_version ? `<p class='note-sm'>The lowest release clearing every listed advisory is <strong>${escHtml(adv.min_safe_version)}</strong>.</p>` : '') + '</div>' : ''}
+  <div class="card"><h3 class="h3-sm">How the score works</h3><div class="prose small">
+    <p>Each control is a point, weighted by the severity of what it detects (critical 10, high 5, medium 2, low 1). A control fails when it has at least one open finding in its scope; its weight then uses the finding's effective severity. The score is the weighted share of assessed controls that pass. The overall score combines platform and workflows ${Math.trunc(s.global.composition.platform * 100)}/${Math.trunc(s.global.composition.workflows * 100)}.</p>
+    <p>Controls that could not be assessed are excluded from both sides of the calculation: they neither help nor hurt the score, and they are not evidence of compliance. While a critical finding is open, the grade is capped at <em>Needs attention</em> whatever the arithmetic says.</p>
+    <p>Severity is contextual in the workflows: node types able to run code, commands, SQL or file operations are graded higher when data from an untrusted trigger (webhook, form, chat, MCP, email, or an unrestricted sub-workflow call) can reach them.</p></div></div>
+  ${naRows ? '<details class="card"><summary><h3 class="h3-sm">Control points not assessed (' + naCount + ')</h3></summary><div class="tw"><table class="tbl"><thead><tr><th>Control</th><th>Title</th><th>Scope</th><th>Reason</th></tr></thead><tbody>' + naRows + '</tbody></table></div></details>' : ''}
+</section>
+</main>
+<footer class="foot"><div class="wrap foot-in">${logoWhite}
+  <p>This document describes exploitable weaknesses in a production system. It is confidential and intended for the security team of ${escHtml(m.client)}.</p>
+  <p class="mono">Generated ${escHtml(m.generated_at)} · control catalog ${escHtml(m.catalog_version)} · scoring policy ${escHtml(m.policy_version)}</p></div></footer>`;
+
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; font-src data:; img-src data:; script-src 'unsafe-inline'">
+<title>n8n security review — ${escHtml(m.client)}</title>
+<style>${fonts}${REPORT_ASSETS.css}</style></head><body>${body}<script>${REPORT_ASSETS.js}</script></body></html>`;
+}
+
+// --------------------------------------------------------------------------- spreadsheet and email
+/** Rows for findings.xlsx: the columns of the CLI's spreadsheet, platform first. */
+function findingRows(result) {
+  const live = result.findings.filter((f) => ['open', 'accepted'].includes(f.status ?? 'open'));
+  const key = (f) => [f.scope_type === 'platform' ? 0 : 1, SEV_ORDER_R.indexOf(f.severity), f.scope_name || '', f.title];
+  return sortByR(live, key).map((f) => ({
+    'Vulnerability title': f.title, 'Vulnerability type': f.category, Scope: f.scope_type === 'platform' ? 'platform' : f.scope_name,
+    Severity: f.severity, Rule: f.rule_id, Node: f.node_name || '', Owner: f.owner_email || '',
+    Status: f.status === 'accepted' ? 'Accepted' : 'To do', Comment: ''}));
+}
+
+function email(result, runs) {
+  const m = result.meta, g = result.scores.global, sev = result.stats.open_by_severity;
+  const prev = runs && runs.length > 1 ? runs[runs.length - 2] : null;
+  const delta = (sv) => (prev ? ` <span style="color:#565273">(${signed(sev[sv] - ((prev.open_by_severity || {})[sv] || 0))})</span>` : '');
+  const score = g.score === null ? 'n/a' : pyG(g.score) + '/100';
+  const subject = `n8n security review — ${m.client} (${m.instance_id}) — ${score}, ${g.band_label}`;
+  const top = result.stats.top_findings.map((t) => `<li><strong>${escHtml(t.severity)}</strong> — ${escHtml(t.title)} <span style="color:#565273">(${escHtml(t.scope)})</span></li>`).join('');
+  const html = `<div style="font-family:Segoe UI,Arial,sans-serif;color:#0B0A14;max-width:640px">
+<p>Weekly n8n security review of <strong>${escHtml(m.client)}</strong>, instance <strong>${escHtml(m.instance_id)}</strong>, run ${escHtml(m.generated_at.slice(0, 10))}.</p>
+<p style="font-size:20px;margin:16px 0"><strong>${score}</strong> · ${escHtml(g.band_label)}${g.cap_reason ? ` <span style="color:#9A3A00">(held: ${escHtml(g.cap_reason)})</span>` : ''}</p>
+<p>Open findings: ${result.stats.open_total}${prev ? ` <span style="color:#565273">(${signed(result.stats.open_total - prev.open_total)} since ${escHtml(prev.run_at.slice(0, 10))})</span>` : ''}</p>
+<ul>${SEV_ORDER_R.map((sv) => `<li>${cap1(sv)}: ${sev[sv]}${delta(sv)}</li>`).join('')}</ul>
+${top ? `<p>Highest-severity findings:</p><ol>${top}</ol>` : ''}
+<p>The full report is attached (open it in a browser). The findings spreadsheet and the run history are in the SharePoint review folder.</p>
+<p style="color:#565273;font-size:12px">Confidential — describes exploitable weaknesses in a production system. ${g.not_assessed} control point(s) could not be assessed and are not evidence of compliance.</p>
+</div>`;
+  return {subject, html};
+}
