@@ -174,7 +174,9 @@ def code(name, js, pos):
 
 def http(name, pos, url, *, method="GET", auth=None, query=None, body=None, paginate=0, stop="", text=False,
          full=True, redirects=True, timeout=30000, tolerant=True, **extra):
-    options: dict = {"timeout": timeout}
+    # Instances under review sit behind the company's internal CA. ponytail: TLS verification is off on every
+    # HTTP Request node; trusting the CA instead (NODE_EXTRA_CA_CERTS on the n8n container) lets this go.
+    options: dict = {"timeout": timeout, "allowUnauthorizedCerts": True}
     if full:
         options["response"] = {"response": {"fullResponse": True, "neverError": True, **({"responseFormat": "text"} if text else {})}}
     if not redirects:
@@ -266,7 +268,9 @@ def instance_probes(x) -> list:
 
 
 def report_file(pos):
-    return node("Report file", "n8n-nodes-base.convertToFile", 1.1, {"operation": "toBinary", "sourceProperty": "html",
+    # Version 1 on purpose: from 1.1, "toBinary" ignores dataIsBase64 and always decodes base64, which
+    # turned the HTML into a 14-byte file. Version 1 writes the string as UTF-8 with our MIME type.
+    return node("Report file", "n8n-nodes-base.convertToFile", 1, {"operation": "toBinary", "sourceProperty": "html",
                 "options": {"dataIsBase64": False, "fileName": "={{ $json.fileName }}", "mimeType": "text/html"}}, pos)
 
 

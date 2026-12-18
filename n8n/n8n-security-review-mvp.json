@@ -33,6 +33,7 @@
     "url": "={{ $('Config').first().json.instanceUrl.replace(/\\/+$/, '') }}/api/v1/users",
     "options": {
      "timeout": 30000,
+     "allowUnauthorizedCerts": true,
      "response": {
       "response": {
        "fullResponse": true,
@@ -91,6 +92,7 @@
     "url": "={{ $('Config').first().json.instanceUrl.replace(/\\/+$/, '') }}/api/v1/workflows",
     "options": {
      "timeout": 30000,
+     "allowUnauthorizedCerts": true,
      "response": {
       "response": {
        "fullResponse": true,
@@ -149,6 +151,7 @@
     "url": "={{ $('Config').first().json.instanceUrl.replace(/\\/+$/, '') }}/api/v1/projects",
     "options": {
      "timeout": 30000,
+     "allowUnauthorizedCerts": true,
      "response": {
       "response": {
        "fullResponse": true,
@@ -204,6 +207,7 @@
     "url": "={{ $('Config').first().json.instanceUrl.replace(/\\/+$/, '') }}/api/v1/credentials",
     "options": {
      "timeout": 30000,
+     "allowUnauthorizedCerts": true,
      "response": {
       "response": {
        "fullResponse": true,
@@ -259,6 +263,7 @@
     "url": "={{ $('Config').first().json.instanceUrl.replace(/\\/+$/, '') }}/api/v1/variables",
     "options": {
      "timeout": 30000,
+     "allowUnauthorizedCerts": true,
      "response": {
       "response": {
        "fullResponse": true,
@@ -314,6 +319,7 @@
     "url": "={{ $('Config').first().json.instanceUrl.replace(/\\/+$/, '') }}/api/v1/community-packages",
     "options": {
      "timeout": 30000,
+     "allowUnauthorizedCerts": true,
      "response": {
       "response": {
        "fullResponse": true,
@@ -369,6 +375,7 @@
     "url": "={{ $('Config').first().json.instanceUrl.replace(/\\/+$/, '') }}/api/v1/executions",
     "options": {
      "timeout": 30000,
+     "allowUnauthorizedCerts": true,
      "response": {
       "response": {
        "fullResponse": true,
@@ -428,6 +435,7 @@
     "url": "={{ $('Config').first().json.instanceUrl.replace(/\\/+$/, '') }}/api/v1/audit",
     "options": {
      "timeout": 90000,
+     "allowUnauthorizedCerts": true,
      "response": {
       "response": {
        "fullResponse": true,
@@ -459,6 +467,7 @@
     "url": "={{ $('Config').first().json.instanceUrl.replace(/\\/+$/, '') }}/metrics",
     "options": {
      "timeout": 15000,
+     "allowUnauthorizedCerts": true,
      "response": {
       "response": {
        "fullResponse": true,
@@ -491,6 +500,7 @@
     "url": "={{ $('Config').first().json.instanceUrl.replace(/\\/+$/, '') }}/api/v1/docs/",
     "options": {
      "timeout": 15000,
+     "allowUnauthorizedCerts": true,
      "response": {
       "response": {
        "fullResponse": true,
@@ -523,6 +533,7 @@
     "url": "={{ $('Config').first().json.instanceUrl.replace(/\\/+$/, '') }}/api/v1/workflows",
     "options": {
      "timeout": 15000,
+     "allowUnauthorizedCerts": true,
      "response": {
       "response": {
        "fullResponse": true,
@@ -555,6 +566,7 @@
     "url": "={{ $('Config').first().json.instanceUrl.replace(/\\/+$/, '').replace(/^https:/i, 'http:') }}/",
     "options": {
      "timeout": 15000,
+     "allowUnauthorizedCerts": true,
      "response": {
       "response": {
        "fullResponse": true,
@@ -587,6 +599,7 @@
     "url": "={{ $('Config').first().json.instanceUrl.replace(/\\/+$/, '') }}/",
     "options": {
      "timeout": 15000,
+     "allowUnauthorizedCerts": true,
      "response": {
       "response": {
        "fullResponse": true,
@@ -639,7 +652,7 @@
    "id": "1ef6ec76-bdae-5d04-aea1-37027262bb47",
    "name": "Report file",
    "type": "n8n-nodes-base.convertToFile",
-   "typeVersion": 1.1,
+   "typeVersion": 1,
    "position": [
     3520,
     0

@@ -219,14 +219,27 @@ def test_mvp_is_one_manual_chain_on_the_instance_alone(mvp, catalog, policy):
     for absent in ("management.azure.com", "sharepoint", "openai", "api.github.com", "osv.dev"):
         assert absent not in calls, absent
     assert mvp["settings"]["saveDataSuccessExecution"] == "none"
-    raw, _ = wf_rules().evaluate(wf_rules().build_graphs([{**mvp, "id": "mvp", "active": True}]), catalog, policy,
-                                 {"protocol": "https"}, {"exec_stats": "none"})
-    assert all(f["warning_only"] for f in wf_rules().to_findings(raw, catalog, policy, {}, {}, "i"))
+    assert self_audit(mvp, catalog, policy) == only_tls_findings(mvp)
 
 
 def wf_rules():
     from n8naudit.analyzer import workflows
     return workflows
+
+
+def self_audit(w, catalog, policy) -> set:
+    """The findings our own auditor raises on this workflow, inventory notes aside."""
+    raw, _ = wf_rules().evaluate(wf_rules().build_graphs([{**w, "id": "self", "active": True}]), catalog, policy,
+                                 {"protocol": "https"}, {"exec_stats": "none"})
+    return {(f["rule_id"], f["node_name"]) for f in wf_rules().to_findings(raw, catalog, policy, {}, {}, "i") if not f["warning_only"]}
+
+
+def only_tls_findings(w) -> set:
+    """TLS verification is off on every HTTP Request node (internal CA), and our auditor says so:
+    WF-HTTP-001 on each of them, and nothing else."""
+    http = [n for n in w["nodes"] if n["type"] == "n8n-nodes-base.httpRequest"]
+    assert http and all(n["parameters"]["options"]["allowUnauthorizedCerts"] is True for n in http)
+    return {("WF-HTTP-001", n["name"]) for n in http}
 
 
 def test_mvp_simulated_run_matches_the_cli(mvp, inputs, catalog, policy):
@@ -253,6 +266,27 @@ def test_mvp_simulated_run_matches_the_cli(mvp, inputs, catalog, policy):
     assert out["email"]["subject"].startswith("n8n security review — Client Example SA (prod)")
     assert out["fileName"].startswith("n8n-security-review-prod-") and out["fileName"].endswith(".html")
     assert not [s for s in ("ghp_FAKE", "AKIAFAKE", "xoxb-FAKE") if s in json.dumps(out)]
+
+
+def convert_to_file(node: dict, item: dict) -> bytes:
+    """What n8n's Convert to File "toBinary" writes (packages/nodes-base/nodes/Files/ConvertToFile):
+    only version 1 reads dataIsBase64; later versions always decode the source as base64."""
+    import base64
+    opts = node["parameters"]["options"]
+    value = item[node["parameters"]["sourceProperty"]]
+    if node["typeVersion"] == 1 and opts.get("dataIsBase64") is False:
+        return value.encode("utf-8")
+    return base64.b64decode(re.sub(r"[^A-Za-z0-9+/=]", "", value) + "===")
+
+
+@pytest.mark.parametrize("path", [build.OUT, build.OUT_MVP], ids=["weekly", "mvp"])
+def test_the_report_file_is_the_html_itself(path):
+    # regression: on version 1.1 the HTML was decoded as base64 and emailed as a 14-byte file
+    w = json.loads(path.read_text(encoding="utf-8"))
+    node = next(n for n in w["nodes"] if n["name"] == "Report file")
+    html = "<!doctype html>\n<html lang=\"en\"><title>n8n security review — Client</title></html>"
+    assert convert_to_file(node, {"html": html}) == html.encode("utf-8")
+    assert node["parameters"]["options"]["mimeType"] == "text/html"
 
 
 # --------------------------------------------------------------------------- the workflow file
@@ -298,11 +332,7 @@ def test_ai_runs_on_the_built_in_azure_openai_nodes(workflow):
 
 
 def test_the_workflow_passes_its_own_audit(workflow, catalog, policy):
-    from n8naudit.analyzer import workflows as wf
-    w = {**workflow, "id": "self", "active": True}
-    raw, _ = wf.evaluate(wf.build_graphs([w]), catalog, policy, {"protocol": "https"}, {"exec_stats": "none"})
-    findings = wf.to_findings(raw, catalog, policy, {}, {}, "i")
-    assert findings and all(f["warning_only"] for f in findings), [(f["rule_id"], f["node_name"]) for f in findings if not f["warning_only"]]
+    assert self_audit(workflow, catalog, policy) == only_tls_findings(workflow)
 
 
 def test_execution_data_is_not_kept(workflow):

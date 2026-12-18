@@ -195,6 +195,11 @@ Worth knowing:
   Unlike the CLI's strict schema, JSON mode does not stop the model from naming a rule it was not
   offered; such answers are discarded and counted, as in the CLI, and a failed or malformed answer
   leaves that node's AI-only controls not assessed.
+- **TLS certificate checks are off** on every HTTP Request node of both workflows, because the
+  instances under review use certificates from the company's internal CA. Anyone able to intercept
+  that traffic could capture the n8n API key, and the review reports its own workflow under
+  `WF-HTTP-001`. The better setting: trust the CA with `NODE_EXTRA_CA_CERTS` on the n8n container,
+  then turn *Ignore SSL Issues* off again in the HTTP Request nodes (or in `n8n/build.py`).
 - Probes run from inside the instance's network (`vantage: internal`); exposure is judged from the
   Azure ingress configuration.
 - The spreadsheet has one sheet, with the scope in a column, where the CLI writes two.
