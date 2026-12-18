@@ -351,14 +351,123 @@ function render(result, catalog, runs = null, historyNote = null) {
 }
 
 // --------------------------------------------------------------------------- spreadsheet and email
-/** Rows for findings.xlsx: the columns of the CLI's spreadsheet, platform first. */
-function findingRows(result) {
+// Same layout as builder.workbook_sheets() in the CLI; tests/test_n8n_workflow.py compares the two files.
+const FINDING_HEADER = ['Vulnerability title', 'Vulnerability type', 'Scope', 'Severity', 'Rule', 'Node', 'Owner', 'Status', 'Comment'];
+const FINDING_WIDTHS = [58, 30, 30, 11, 14, 28, 30, 13, 40];
+const OVERVIEW_HEADER = ['Scope', 'Critical', 'High', 'Medium', 'Low', 'Open findings', 'Not scored'];
+const OVERVIEW_WIDTHS = [58, 11, 11, 11, 11, 15, 13];
+
+function sheetName(name, used) { // a valid, unique Excel sheet name: no []:*?/\, at most 31 characters
+  const base = [...(name || '').replace(/[[\]:*?/\\]/g, ' ').trim()].slice(0, 31).join('') || 'Workflow';
+  let out = base;
+  for (let n = 2; used.has(out.toLowerCase()); n++) out = `${[...base].slice(0, 31 - ` (${n})`.length).join('')} (${n})`;
+  used.add(out.toLowerCase());
+  return out;
+}
+
+/** The spreadsheet: an overview (open findings by severity, the platform then each workflow), the
+ *  platform findings, then one sheet per workflow with findings. "Not scored" counts the rows the
+ *  score leaves out: accepted risks, inventory items and low-confidence AI findings. */
+function workbookSheets(result) {
   const live = result.findings.filter((f) => ['open', 'accepted'].includes(f.status ?? 'open'));
-  const key = (f) => [f.scope_type === 'platform' ? 0 : 1, SEV_ORDER_R.indexOf(f.severity), f.scope_name || '', f.title];
-  return sortByR(live, key).map((f) => ({
-    'Vulnerability title': f.title, 'Vulnerability type': f.category, Scope: f.scope_type === 'platform' ? 'platform' : f.scope_name,
-    Severity: f.severity, Rule: f.rule_id, Node: f.node_name || '', Owner: f.owner_email || '',
-    Status: f.status === 'accepted' ? 'Accepted' : 'To do', Comment: ''}));
+  const counts = (fs) => {
+    const scored = fs.filter((f) => (f.status ?? 'open') === 'open' && !f.warning_only && !f.informational);
+    return [...SEV_ORDER_R.map((sv) => scored.filter((f) => f.severity === sv).length), scored.length, fs.length - scored.length];
+  };
+  const rows = (fs) => sortByR(fs, (f) => [SEV_ORDER_R.indexOf(f.severity), f.title]).map((f) => [
+    f.title, f.category, f.scope_type === 'platform' ? 'platform' : f.scope_name, f.severity, f.rule_id, f.node_name || '',
+    f.owner_email || '', f.status === 'accepted' ? 'Accepted' : 'To do', '']);
+  const plat = live.filter((f) => f.scope_type === 'platform');
+  const wfs = result.per_workflow.map((w) => [w, live.filter((f) => f.scope_type === 'workflow' && f.scope_id === w.workflow_id)]);
+  const overview = [['Platform', ...counts(plat)], ...wfs.map(([w, fs]) => [w.workflow_name || '', ...counts(fs)])];
+  overview.push(['Total', ...OVERVIEW_HEADER.slice(1).map((_, i) => overview.reduce((s, r) => s + r[i + 1], 0))]);
+  const used = new Set(['overview', 'platform']);
+  return [{name: 'Overview', header: OVERVIEW_HEADER, rows: overview, widths: OVERVIEW_WIDTHS},
+          {name: 'Platform', header: FINDING_HEADER, rows: rows(plat), widths: FINDING_WIDTHS},
+          ...wfs.filter(([, fs]) => fs.length).map(([w, fs]) => ({name: sheetName(w.workflow_name, used), header: FINDING_HEADER, rows: rows(fs), widths: FINDING_WIDTHS}))];
+}
+
+// --------------------------------------------------------------------------- xlsx writer
+// ponytail: n8n's Convert to File writes one sheet only, and a Code node cannot load a library, so this
+// writes the SpreadsheetML parts into an uncompressed ("stored") zip. Inline strings, one header style.
+const xmlEsc = (v) => String(v).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const colName = (i) => (i >= 26 ? colName(Math.floor(i / 26) - 1) : '') + String.fromCharCode(65 + (i % 26));
+const utf8 = (s) => { const b = unescape(encodeURIComponent(s)); const out = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) out[i] = b.charCodeAt(i); return out; };
+let CRC_TABLE = null;
+function crc32(bytes) {
+  if (!CRC_TABLE) CRC_TABLE = Array.from({length: 256}, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+  let c = 0xFFFFFFFF;
+  for (const b of bytes) c = CRC_TABLE[(c ^ b) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+function zipStored(files) { // [{name, data: Uint8Array}] -> Uint8Array
+  const parts = [], central = [];
+  let offset = 0;
+  const le = (n, size) => Array.from({length: size}, (_, i) => (n >>> (8 * i)) & 0xFF);
+  for (const f of files) {
+    const name = utf8(f.name), crc = crc32(f.data), n = f.data.length;
+    const common = [...le(20, 2), ...le(0x0800, 2), ...le(0, 2), ...le(0, 2), ...le(0x21, 2), ...le(crc, 4), ...le(n, 4), ...le(n, 4), ...le(name.length, 2), ...le(0, 2)];
+    const local = Uint8Array.from([...le(0x04034b50, 4), ...common]);
+    parts.push(local, name, f.data);
+    central.push(Uint8Array.from([...le(0x02014b50, 4), ...le(20, 2), ...common, ...le(0, 2), ...le(0, 2), ...le(0, 2), ...le(0, 4), ...le(offset, 4)]), name);
+    offset += local.length + name.length + n;
+  }
+  const size = central.reduce((s, c) => s + c.length, 0);
+  const end = Uint8Array.from([...le(0x06054b50, 4), ...le(0, 4), ...le(files.length, 2), ...le(files.length, 2), ...le(size, 4), ...le(offset, 4), ...le(0, 2)]);
+  const all = [...parts, ...central, end], out = new Uint8Array(all.reduce((s, p) => s + p.length, 0));
+  let at = 0;
+  for (const p of all) { out.set(p, at); at += p.length; }
+  return out;
+}
+function base64(bytes) {
+  const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const n = (bytes[i] << 16) | ((bytes[i + 1] || 0) << 8) | (bytes[i + 2] || 0);
+    s += A[n >> 18 & 63] + A[n >> 12 & 63] + (i + 1 < bytes.length ? A[n >> 6 & 63] : '=') + (i + 2 < bytes.length ? A[n & 63] : '=');
+  }
+  return s;
+}
+
+/** The workbook of workbookSheets(), base64-encoded, for a Convert to File "toBinary" node. */
+function xlsxBase64(sheets) {
+  const cell = (v, r, c, style) => (v === '' || v === null ? '' : `<c r="${colName(c)}${r}"${style ? ' s="1"' : ''}${typeof v === 'number'
+    ? `><v>${v}</v></c>` : ` t="inlineStr"><is><t xml:space="preserve">${xmlEsc(v)}</t></is></c>`}`); // no empty cells
+  const sheetXml = (sh) => {
+    const last = colName(sh.header.length - 1), n = Math.max(sh.rows.length + 1, 2);
+    const rows = [sh.header, ...sh.rows].map((r, i) => `<row r="${i + 1}">${r.map((v, c) => cell(v, i + 1, c, i === 0)).join('')}</row>`).join('');
+    const status = sh.header === FINDING_HEADER ? `<dataValidations count="1"><dataValidation type="list" allowBlank="1" sqref="H2:H${n + 200}"><formula1>"To do,In progress,Done,Accepted"</formula1></dataValidation></dataValidations>` : '';
+    return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+      + '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+      + `<cols>${sh.widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('')}</cols>`
+      + `<sheetData>${rows}</sheetData><autoFilter ref="A1:${last}${n}"/>${status}</worksheet>`;
+  };
+  const quoted = (name) => `'${name.replace(/'/g, "''")}'`;
+  const files = [
+    ['[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+      + '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'
+      + '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+      + '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+      + sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('') + '</Types>'],
+    ['_rels/.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+      + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'],
+    ['xl/workbook.xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+      + `<sheets>${sheets.map((sh, i) => `<sheet name="${xmlEsc(sh.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('')}</sheets>`
+      + `<definedNames>${sheets.map((sh, i) => `<definedName name="_xlnm._FilterDatabase" localSheetId="${i}" hidden="1">${xmlEsc(quoted(sh.name))}!$A$1:$${colName(sh.header.length - 1)}$${Math.max(sh.rows.length + 1, 2)}</definedName>`).join('')}</definedNames></workbook>`],
+    ['xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+      + sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('')
+      + `<Relationship Id="rId${sheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`],
+    ['xl/styles.xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+      + '<fonts count="2"><font><sz val="11"/><name val="Aptos"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Aptos"/></font></fonts>'
+      + '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF250F6B"/></patternFill></fill></fills>'
+      + '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+      + '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+      + '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+      + '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment vertical="center"/></xf></cellXfs>'
+      + '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>'],
+    ...sheets.map((sh, i) => [`xl/worksheets/sheet${i + 1}.xml`, sheetXml(sh)]),
+  ];
+  return base64(zipStored(files.map(([name, xml]) => ({name, data: utf8(xml)}))));
 }
 
 function email(result, runs) {

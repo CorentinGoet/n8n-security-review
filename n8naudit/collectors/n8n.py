@@ -155,10 +155,17 @@ def collect_inventory(api: N8nApi, window_days: int = 7, abandon_days: int = 90,
     } for u in U["rows"]]
 
     # ---- projects
+    # The project listing no longer carries members: a team project lists them on its own endpoint
+    # (a personal project is named after its owner, see owner_of).
+    team_members = {str(p.get("id")): api.list(f"/projects/{p.get('id')}/users")
+                    for p in P["rows"] if p.get("type") == "team"}
     projects = []
     for p in P["rows"]:
         members = [{"user_id": str(m.get("userId") or (m.get("user") or {}).get("id")),
                     "role": m.get("role")} for m in (p.get("relations") or p.get("members") or [])]
+        listed = team_members.get(str(p.get("id"))) or {}
+        if not members and listed.get("ok"):
+            members = [{"user_id": str(u.get("id")), "role": u.get("role")} for u in listed["rows"]]
         projects.append({"id": str(p.get("id")), "name": p.get("name"), "type": p.get("type"),
                          "members": members})
     by_project = {p["id"]: p for p in projects}

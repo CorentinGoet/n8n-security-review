@@ -59,16 +59,25 @@ const osvOk = !!v.installed && ok(osv);
 const version = versionEnvelope(v, installedDate, osvOk, osvOk ? (osv.body.vulns || []) : [], v.auditReport);
 """
 
+TEAM_PROJECTS = """const ids = $('List projects').all().flatMap((i) => (i.json.body && i.json.body.data) || [])
+  .filter((p) => p.type === 'team').map((p) => p.id);
+return (ids.length ? ids : [null]).map((id) => ({json: {id}}));
+"""
+
 # The instance's own data: API listings and unauthenticated probes. Needs `catalog` and `policy`.
 COLLECT = """const th = policy.thresholds;
 const win = th.workflow_health_window_days.value, abandon = th.workflow_abandonment_days.value;
 const horizon = Date.now() - Math.max(win, abandon) * 86400000;
 const olderThanHorizon = (page) => { const s = page.map((e) => parseTs(e.startedAt)).filter((t) => t !== null); return s.length > 0 && Math.min(...s) < horizon; };
 const pages = (name) => $(name).all().map((i) => i.json);
+// one member listing per team project, in the order of the Team projects items
+const teamMembers = () => { const ids = $('Team projects').all().map((i) => i.json.id), got = pages('List project members');
+  return Object.fromEntries(ids.map((id, i) => [id, listResult(got[i] ? [got[i]] : [])]).filter(([id]) => id)); };
 const n8n = collectInventory({
   users: listResult(pages('List users')), workflows: listResult(pages('List workflows')),
   projects: listResult(pages('List projects')), credentials: listResult(pages('List credentials')),
   variables: listResult(pages('List variables')), packages: listResult(pages('List community packages')),
+  members: teamMembers(),
   executions: listResult(pages('List executions'), %(pages)d, olderThanHorizon),
 }, cfg.instanceUrl, win, abandon);
 const probes = probesFrom(cfg.instanceUrl, {metrics: one('Probe /metrics'), swagger: one('Probe Swagger UI'),
@@ -105,7 +114,7 @@ result.exec_summary.text = templateSummary(result.exec_summary.facts);
 result.exec_summary.source = 'template';
 const base = `n8n-security-review-${cfg.instanceId}-${result.meta.generated_at.slice(0, 10)}`;
 return [{json: {html: render(result, catalog), fileName: `${base}.html`, xlsxName: `${base}-findings.xlsx`,
-                rows: findingRows(result), email: email(result, null), score: result.scores.global.score}}];
+                xlsx: xlsxBase64(workbookSheets(result)), email: email(result, null), score: result.scores.global.score}}];
 """
 
 SCORE = ONE + """const {catalog, policy} = one('Catalog & policy');
@@ -139,7 +148,7 @@ return [{json: {
   html: render(result, catalog, previous === null ? null : runs, previous === null ? 'The run history could not be read from SharePoint, so this run was not recorded. Create history.json (containing []) in the review folder.' : null),
   fileName: `${base}.html`, xlsxName: `${base}-findings.xlsx`,
   historyOk: previous !== null, historyJson: JSON.stringify([...(previous || []), historyEntry(result)], null, 1),
-  rows: findingRows(result), email: email(result, runs), score: result.scores.global.score,
+  xlsx: xlsxBase64(workbookSheets(result)), email: email(result, runs), score: result.scores.global.score,
 }}];
 """
 
@@ -199,7 +208,7 @@ def http(name, pos, url, *, method="GET", auth=None, query=None, body=None, pagi
     if body:
         p.update(sendBody=True, specifyBody="json", jsonBody=body)
     settings = {"executeOnce": True, "alwaysOutputData": True, **({"onError": "continueRegularOutput"} if tolerant else {})}
-    return node(name, "n8n-nodes-base.httpRequest", 4.2, p, pos, **settings, **extra)
+    return node(name, "n8n-nodes-base.httpRequest", 4.2, p, pos, **{**settings, **extra})
 
 
 def if_true(name, expr, pos):
@@ -245,6 +254,11 @@ def instance_api(x, th) -> list:
         http("List users", (next(x), 0), api + "/users", auth=n8n_api, query={"limit": "250", "includeRole": "true"}, paginate=50, tolerant=False),
         http("List workflows", (next(x), 0), api + "/workflows", auth=n8n_api, query={"limit": "250", "excludePinnedData": "false"}, paginate=50, tolerant=False),
         http("List projects", (next(x), 0), api + "/projects", auth=n8n_api, query={"limit": "250"}, paginate=50),
+        # Team projects list their members on their own endpoint: one call per team project. With none,
+        # one item with no id keeps the chain going; its call fails and is ignored.
+        code("Team projects", TEAM_PROJECTS, (next(x), 0)),
+        http("List project members", (next(x), 0), api + "/projects/{{ $json.id }}/users", auth=n8n_api,
+             query={"limit": "250"}, executeOnce=False),
         http("List credentials", (next(x), 0), api + "/credentials", auth=n8n_api, query={"limit": "250"}, paginate=50),
         http("List variables", (next(x), 0), api + "/variables", auth=n8n_api, query={"limit": "250"}, paginate=50),
         http("List community packages", (next(x), 0), api + "/community-packages", auth=n8n_api, query={"limit": "250"}, paginate=50),
@@ -278,15 +292,12 @@ def report_file(pos, binary="data"):
                 "options": {"dataIsBase64": False, "fileName": "={{ $json.fileName }}", "mimeType": "text/html"}}, pos)
 
 
-def findings_spreadsheet(source, pos, binary="data"):
-    """findings.xlsx from the `rows` of `source`: one item per row, then one file. Returns both node names."""
-    rows = node("One row per finding", "n8n-nodes-base.splitOut", 1, {"fieldToSplitOut": "rows", "options": {}}, pos,
-                alwaysOutputData=True)  # no finding still makes a (blank) spreadsheet, so the run carries on
-    xlsx = node("Findings spreadsheet", "n8n-nodes-base.convertToFile", 1.1, {"operation": "xlsx", "binaryPropertyName": binary,
-                "options": {"fileName": "={{ $('" + source + "').first().json.xlsxName }}", "sheetName": "Findings", "headerRow": True}},
-                (pos[0] + 220, pos[1]))
-    chain(rows, xlsx)
-    return rows, xlsx
+def findings_spreadsheet(pos, binary="data"):
+    """findings.xlsx: the Code node builds the whole workbook (several sheets, which Convert to File
+    cannot), as base64 in `xlsx`; "toBinary" decodes it into the file."""
+    return node("Findings spreadsheet", "n8n-nodes-base.convertToFile", 1.1, {"operation": "toBinary", "sourceProperty": "xlsx",
+                "binaryPropertyName": binary, "options": {"fileName": "={{ $json.xlsxName }}",
+                "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}}, pos)
 
 
 def email_report(source, pos, files=("data",)):
@@ -349,8 +360,8 @@ def build_mvp() -> dict:
     # the report (binary "report") and the spreadsheet (binary "findings") on one item.
     rx = next(x)
     chain("Build report", report_file((rx, -120), binary="report"))
-    rows, xlsx = findings_spreadsheet("Build report", (rx, 120), binary="findings")
-    chain("Build report", rows)
+    xlsx = findings_spreadsheet((rx, 120), binary="findings")
+    chain("Build report", xlsx)
     node("Both files", "n8n-nodes-base.merge", 3.2, {"mode": "combine", "combineBy": "combineByPosition", "options": {}}, (rx + 440, 0))
     edges.extend([("Report file", "Both files", 0, 0), (xlsx, "Both files", 0, 1)])
     chain("Both files", email_report("Build report", (rx + 660, 0), files=("report", "findings")))
@@ -407,7 +418,7 @@ def build() -> dict:
     report_file((rx + 220, -200))
     sharepoint("Upload report", (rx + 440, -300), "upload", fileName="={{ $('Render').first().json.fileName }}", fileContents="data")
     email_report("Render", (rx + 440, -120))
-    findings_spreadsheet("Render", (rx + 220, 40))
+    findings_spreadsheet((rx + 220, 40))
     sharepoint("Upload findings", (rx + 660, 40), "upload", fileName="={{ $('Render').first().json.xlsxName }}", fileContents="data")
     if_true("History readable?", "={{ $json.historyOk }}", (rx + 220, 220))
     node("History file", "n8n-nodes-base.convertToFile", 1.1, {"operation": "toText", "sourceProperty": "historyJson",
@@ -415,8 +426,7 @@ def build() -> dict:
     sharepoint("Upload history", (rx + 660, 200), "upload", fileName="history.json", fileContents="data")
     chain("Render", "Report file", "Upload report")
     chain("Report file", "Email report")
-    chain("Render", "One row per finding")
-    chain("Findings spreadsheet", "Upload findings")
+    chain("Render", "Findings spreadsheet", "Upload findings")
     chain("Render", "History readable?", "History file", "Upload history")
     return workflow("n8n security review (weekly)")
 

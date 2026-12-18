@@ -27,7 +27,10 @@ function buildContext(n8n, platform, version, probes, catalog, policy, editionOv
   return {
     controls, raw_env: env, env_available: get(or(platform.coverage, {}), 'env') === 'full', edition, edition_source: editionSource,
     queue_mode: queueMode, coverage: {...or(n8n.coverage, {}), ...or(platform.coverage, {}), ...or(version.coverage, {})},
-    users, owners, platform_owner: owners.length ? {id: owners[0].id, email: owners[0].email} : null,
+    users, owners,
+    // who answers for platform findings: the instance owner, then every active admin
+    platform_contacts: [...owners, ...users.filter((u) => u.role === 'global:admin' && !u.disabled && !u.is_pending)]
+      .map((u) => u.email).filter(Boolean).join(', ') || null,
     workflows: or(n8n.workflows, []), credentials: or(n8n.credentials, []), variables: or(n8n.variables, []),
     community_packages: or(n8n.community_packages, []), azure: or(platform.azure, {}), exposure, probes: probes || {},
     inline_secret_vars: or(platform.inline_secret_vars, []), platform_source: get(or(platform.meta, {}), 'source', 'none'),
@@ -378,7 +381,6 @@ function emitPlatform(C, results, catalog, policy, instanceId) {
   const byId = Object.fromEntries(catalog.controls.map((c) => [c.rule_id, c]));
   const ladder = policy.severity.ladder;
   const cm = or(policy.severity.cvss_mapping, {critical: 9, high: 7, medium: 4, low: 0});
-  const owner = C.platform_owner;
   return results.filter((r) => r.status === 'fail').map((r) => {
     const c = byId[r.rule_id];
     let sev = c.severity;
@@ -395,7 +397,7 @@ function emitPlatform(C, results, catalog, policy, instanceId) {
       category: c.category, severity_base: c.severity, severity: sev, severity_escalated: sev !== c.severity,
       warning_only: !!c.warning_only, scope_type: 'platform', scope_id: 'platform', scope_name: 'Platform',
       node_id: '', node_name: null, node_type: null, detection: c.detection, confidence: 'high', evidence: r.evidence,
-      impact: c.impact, remediation: c.remediation, doc_url: c.doc_url, owasp: get(c, 'owasp'), owner_email: owner ? owner.email : null,
+      impact: c.impact, remediation: c.remediation, doc_url: c.doc_url, owasp: get(c, 'owasp'), owner_email: C.platform_contacts,
     };
     for (const cd of C.contradictions)
       if (cd.control_hint === r.rule_id) f.evidence = {...f.evidence, contradiction: cd.detail, declared_vs_effective: true};

@@ -470,38 +470,79 @@ document.querySelectorAll('.filters').forEach(function(bar){
 
 
 # --------------------------------------------------------------------------- xlsx
+FINDING_HEADER = ["Vulnerability title", "Vulnerability type", "Scope", "Severity", "Rule", "Node", "Owner", "Status", "Comment"]
+FINDING_WIDTHS = [58, 30, 30, 11, 14, 28, 30, 13, 40]
+OVERVIEW_HEADER = ["Scope", "Critical", "High", "Medium", "Low", "Open findings", "Not scored"]
+OVERVIEW_WIDTHS = [58, 11, 11, 11, 11, 15, 13]
+
+
+def sheet_name(name: str | None, used: set) -> str:
+    """A valid, unique Excel sheet name: no []:*?/\\, at most 31 characters."""
+    base = re.sub(r"[\[\]:*?/\\]", " ", name or "").strip()[:31] or "Workflow"
+    out, n = base, 2
+    while out.lower() in used:
+        out = f"{base[:31 - len(f' ({n})')]} ({n})"
+        n += 1
+    used.add(out.lower())
+    return out
+
+
+def workbook_sheets(result: dict) -> list[dict]:
+    """The spreadsheet: an overview (open findings by severity, the platform then each workflow), the
+    platform findings, then one sheet per workflow with findings. "Not scored" counts the rows the
+    score leaves out: accepted risks, inventory items and low-confidence AI findings."""
+    live = [f for f in result["findings"] if f.get("status", "open") in ("open", "accepted")]
+
+    def counts(fs):
+        scored = [f for f in fs if f.get("status", "open") == "open" and not f.get("warning_only") and not f.get("informational")]
+        return [sum(f["severity"] == sv for f in scored) for sv in SEV_ORDER] + [len(scored), len(fs) - len(scored)]
+
+    def rows(fs):
+        return [[f["title"], f["category"], "platform" if f["scope_type"] == "platform" else f["scope_name"], f["severity"],
+                 f["rule_id"], f.get("node_name") or "", f.get("owner_email") or "",
+                 "Accepted" if f.get("status") == "accepted" else "To do", ""]
+                for f in sorted(fs, key=lambda f: (SEV_ORDER.index(f["severity"]), f["title"]))]
+
+    plat = [f for f in live if f["scope_type"] == "platform"]
+    wfs = [(w, [f for f in live if f["scope_type"] == "workflow" and f["scope_id"] == w["workflow_id"]])
+           for w in result["per_workflow"]]
+    overview = [["Platform", *counts(plat)]] + [[w["workflow_name"] or "", *counts(fs)] for w, fs in wfs]
+    overview.append(["Total", *[sum(r[i] for r in overview) for i in range(1, len(OVERVIEW_HEADER))]])
+    used = {"overview", "platform"}
+    return ([{"name": "Overview", "header": OVERVIEW_HEADER, "rows": overview, "widths": OVERVIEW_WIDTHS},
+             {"name": "Platform", "header": FINDING_HEADER, "rows": rows(plat), "widths": FINDING_WIDTHS}]
+            + [{"name": sheet_name(w["workflow_name"], used), "header": FINDING_HEADER, "rows": rows(fs), "widths": FINDING_WIDTHS}
+               for w, fs in wfs if fs])
+
+
 def write_xlsx(result: dict, path: Path) -> bool:
-    """Two worksheets — platform and workflows — as a working base for the teams fixing things."""
+    """findings.xlsx, as a working base for the teams fixing things (layout: workbook_sheets)."""
     try:
         from openpyxl import Workbook
         from openpyxl.styles import Alignment, Font, PatternFill
+        from openpyxl.utils import get_column_letter
         from openpyxl.worksheet.datavalidation import DataValidation
     except ImportError:
         return False
-    header = ["Vulnerability title", "Vulnerability type", "Scope", "Severity", "Rule", "Node",
-              "Owner", "Status", "Comment"]
     wb = Workbook()
+    wb.remove(wb.active)
     head_fill, head_font = PatternFill("solid", fgColor="250F6B"), Font(name="Aptos", bold=True, color="FFFFFF")
-    live = [f for f in result["findings"] if f.get("status", "open") in ("open", "accepted")]
-    key = lambda f: (SEV_ORDER.index(f["severity"]), f["scope_name"] or "", f["title"])  # noqa: E731
-    for i, (title, scope) in enumerate((("Platform", "platform"), ("Workflows", "workflow"))):
-        ws = wb.active if i == 0 else wb.create_sheet()
-        ws.title = title
-        ws.append(header)
+    for sheet in workbook_sheets(result):
+        ws = wb.create_sheet(sheet["name"])
+        ws.append(sheet["header"])
         for c in ws[1]:
             c.fill, c.font = head_fill, head_font
             c.alignment = Alignment(vertical="center")
-        for f in sorted((f for f in live if f["scope_type"] == scope), key=key):
-            ws.append([f["title"], f["category"], "platform" if scope == "platform" else f["scope_name"],
-                       f["severity"], f["rule_id"], f.get("node_name") or "", f.get("owner_email") or "",
-                       "Accepted" if f.get("status") == "accepted" else "To do", ""])
-        widths = [58, 30, 30, 11, 14, 28, 30, 13, 40]
-        for col, w in zip("ABCDEFGHI", widths):
-            ws.column_dimensions[col].width = w
+        for r in sheet["rows"]:
+            ws.append(r)
+        for i, w in enumerate(sheet["widths"], 1):
+            ws.column_dimensions[get_column_letter(i)].width = w
+        last = get_column_letter(len(sheet["header"]))
         ws.freeze_panes = "A2"
-        ws.auto_filter.ref = f"A1:I{max(ws.max_row, 2)}"
-        dv = DataValidation(type="list", formula1='"To do,In progress,Done,Accepted"', allow_blank=True)
-        ws.add_data_validation(dv)
-        dv.add(f"H2:H{max(ws.max_row, 2) + 200}")
+        ws.auto_filter.ref = f"A1:{last}{max(ws.max_row, 2)}"
+        if sheet["header"] is FINDING_HEADER:
+            dv = DataValidation(type="list", formula1='"To do,In progress,Done,Accepted"', allow_blank=True)
+            ws.add_data_validation(dv)
+            dv.add(f"H2:H{max(ws.max_row, 2) + 200}")
     wb.save(path)
     return True

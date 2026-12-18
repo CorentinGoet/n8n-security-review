@@ -204,11 +204,15 @@ function collectInventory(L, baseUrl, windowDays = 7, abandonDays = 90) {
     is_pending: get(u, 'isPending') === true, created_at: get(u, 'createdAt'),
   }));
 
-  const projects = P.rows.map((p) => ({
-    id: pyStr(get(p, 'id')), name: get(p, 'name'), type: get(p, 'type'),
-    members: (or(get(p, 'relations'), or(get(p, 'members'), []))).map((m) =>
-      ({user_id: pyStr(or(get(m, 'userId'), get(or(get(m, 'user'), {}), 'id'))), role: get(m, 'role')})),
-  }));
+  // The project listing no longer carries members: a team project lists them on its own endpoint,
+  // in L.members by project id (a personal project is named after its owner, see ownerOf).
+  const projects = P.rows.map((p) => {
+    let members = (or(get(p, 'relations'), or(get(p, 'members'), []))).map((m) =>
+      ({user_id: pyStr(or(get(m, 'userId'), get(or(get(m, 'user'), {}), 'id'))), role: get(m, 'role')}));
+    const listed = (L.members || {})[pyStr(get(p, 'id'))];
+    if (!members.length && listed && listed.ok) members = listed.rows.map((u) => ({user_id: pyStr(get(u, 'id')), role: get(u, 'role')}));
+    return {id: pyStr(get(p, 'id')), name: get(p, 'name'), type: get(p, 'type'), members};
+  });
   const byProject = Object.fromEntries(projects.map((p) => [p.id, p]));
   const userByEmail = Object.fromEntries(U.rows.filter((u) => get(u, 'email')).map((u) => [pyStr(u.email).toLowerCase(), pyStr(get(u, 'id'))]));
   const ownerOf = (pid, project) => {

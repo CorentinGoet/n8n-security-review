@@ -4,6 +4,7 @@ Parity: both editions read the same mock instance and every stage must agree —
 envelopes, the findings, control results and scores, the AI prompts, and the report, byte for byte.
 Workflow: the generated file is current, its node references resolve, it passes its own audit, and
 its Code nodes, run in order with n8n's $() stubbed, produce the report, history and email."""
+import base64
 import copy
 import json
 import re
@@ -98,10 +99,12 @@ def inputs():
         lists = {k: [get("/api/v1/" + p, headers=h)] for k, p in (
             ("users", "users"), ("workflows", "workflows"), ("projects", "projects"), ("credentials", "credentials"),
             ("variables", "variables"), ("packages", "community-packages"), ("executions", "executions"))}
+        teams = [p["id"] for p in lists["projects"][0]["body"]["data"] if p["type"] == "team"]
+        members = {pid: get(f"/api/v1/projects/{pid}/users", headers=h) for pid in teams}  # one call per team project
         audit = n8n_response(sess.post(n8n_url + "/api/v1/audit", headers=h, json={}))
         probes = {"metrics": get("/metrics"), "swagger": get("/api/v1/docs/"), "apiRoot": get("/api/v1/workflows"),
                   "plain": get("/"), "root": get("/")}
-        yield {"py": py, "url": n8n_url, "up": up_url, "lists": lists, "audit": audit, "probes": probes,
+        yield {"py": py, "url": n8n_url, "up": up_url, "lists": lists, "members": members, "audit": audit, "probes": probes,
                "main": main, "worker": worker, "sess": sess}
     finally:
         nc.GITHUB_API, nc.OSV_API = orig
@@ -112,6 +115,7 @@ def inputs():
 @pytest.fixture(scope="module")
 def js_envelopes(js, inputs):
     L = {k: js.call("listResult", v) for k, v in inputs["lists"].items()}
+    L["members"] = {pid: js.call("listResult", [r]) for pid, r in inputs["members"].items()}
     n8n = js.call("collectInventory", L, inputs["url"], 7, 90)
     platform = js.call("azureEnvelope", inputs["main"], inputs["worker"], "offline az export (az-containerapp-main.json)")
     image = js.call("containerImage", platform)
@@ -193,9 +197,68 @@ def test_trend_history_and_email(js, inputs, catalog, policy):
     assert "Client Example SA" in mail["subject"] and "since 2026-09-14" in mail["html"]
     note = js.call("render", res, catalog, None, "history unavailable")
     assert "history unavailable" in note
-    rows = js.call("findingRows", res)
-    assert rows[0]["Scope"] == "platform" and {r["Status"] for r in rows} <= {"To do", "Accepted"}
-    assert len(rows) == len([f for f in res["findings"] if f["status"] in ("open", "accepted")])
+
+
+# --------------------------------------------------------------------------- the spreadsheet
+def open_xlsx(data: bytes) -> dict:
+    """{sheet name: rows of values}, as Excel would read them."""
+    import io
+    openpyxl = pytest.importorskip("openpyxl")
+    wb = openpyxl.load_workbook(io.BytesIO(data))
+    return {ws.title: [list(r) for r in ws.iter_rows(values_only=True)] for ws in wb.worksheets}
+
+
+def js_xlsx(js, result) -> bytes:
+    import base64
+    return base64.b64decode(js.call("xlsxBase64", js.call("workbookSheets", result)))
+
+
+@pytest.mark.parametrize("ai", [False, True], ids=["no-ai", "with-ai"])
+def test_the_spreadsheet_is_the_cli_spreadsheet(js, inputs, catalog, policy, tmp_path, ai):
+    # the workflow writes the .xlsx itself (several sheets); it must read back exactly like the CLI's file
+    _, py = run_py(inputs["py"], catalog, policy, ai)
+    assert builder.write_xlsx(py, tmp_path / "cli.xlsx")
+    cli = open_xlsx((tmp_path / "cli.xlsx").read_bytes())
+    assert open_xlsx(js_xlsx(js, py)) == cli
+    assert js.call("workbookSheets", py) == [{**s, "header": list(s["header"])} for s in builder.workbook_sheets(py)]
+
+
+def test_spreadsheet_layout_and_owners(js, inputs, catalog, policy):
+    _, py = run_py(inputs["py"], catalog, policy, False)
+    book = open_xlsx(js_xlsx(js, py))
+    vuln, bot = "ZZ-TEST — Deliberately vulnerable fixture (DO NOT ACTIVATE)", "Support assistant"
+    # Overview first, then Platform, then one sheet per workflow with findings (names cut to Excel's 31 characters)
+    ranked = [w["workflow_name"] for w in py["per_workflow"]]                 # lowest score first, as in the report
+    assert list(book) == ["Overview", "Platform"] + [n[:31] for n in ranked if n != "Nightly CRM sync"]
+    overview = {r[0]: r[1:] for r in book["Overview"][1:]}
+    assert book["Overview"][0] == ["Scope", "Critical", "High", "Medium", "Low", "Open findings", "Not scored"]
+    assert list(overview) == ["Platform", *ranked, "Total"]                     # every workflow, with findings or not
+    for scope, sheet in (("Platform", "Platform"), (vuln, vuln[:31]), (bot, bot)):
+        assert sum(overview[scope][4:]) == len(book[sheet]) - 1            # open + not scored = the rows of its sheet
+    assert overview["Total"] == [sum(v[i] for k, v in overview.items() if k != "Total") for i in range(6)]
+    # the open counts are the report's own figures
+    assert overview["Total"][:5] == [py["stats"]["open_by_severity"][sv] for sv in ("critical", "high", "medium", "low")] \
+        + [py["stats"]["open_total"]]
+    assert overview["Nightly CRM sync"] == [0, 0, 0, 0, 0, 0]
+    # owners: the instance owner and every admin on platform findings, the workflow owner on workflow findings
+    assert {r[6] for r in book["Platform"][1:]} == {"alice.martin@client.example, ADM-bob@client.example"}
+    assert {r[6] for r in book[vuln[:31]][1:]} == {"alice.martin@client.example"}
+    assert {r[6] for r in book[bot][1:]} == {"ADM-bob@client.example"}
+
+
+def test_sheet_names_are_valid_and_unique(js):
+    wanted = ["Overview", "a/b: [c]*?", "x" * 40, "X" * 40, "", "Platform"]
+    got = json.loads(js.eval("JSON.stringify((() => { const used = new Set(['overview', 'platform']); return "
+                             + json.dumps(wanted) + ".map((n) => sheetName(n, used)); })())"))
+    used = {"overview", "platform"}
+    assert got == [builder.sheet_name(n, used) for n in wanted]
+    assert got == ["Overview (2)", "a b   c", "x" * 31, "X" * 27 + " (2)", "Workflow", "Platform (2)"]
+
+
+def test_team_project_owner_is_the_project_admin(inputs, js_envelopes):
+    # "Nightly CRM sync" sits in a team project; its members come from /projects/{id}/users
+    for n8n in (inputs["py"]["n8n"], js_envelopes["n8n"]):
+        assert next(w for w in n8n["workflows"] if w["name"] == "Nightly CRM sync")["owner_user_id"] == "u2"
 
 
 # --------------------------------------------------------------------------- the MVP workflow
@@ -216,8 +279,8 @@ def test_mvp_is_one_manual_chain_on_the_instance_alone(mvp, catalog, policy):
     assert collect[-4:-1] == ["Resolve version", "GitHub release date", "OSV advisories"]  # the version checks
     calls = json.dumps([n for n in mvp["nodes"] if n["type"] != "n8n-nodes-base.code"]).lower()  # what the nodes reach
     assert {n["type"] for n in mvp["nodes"]} == {"n8n-nodes-base.manualTrigger", "n8n-nodes-base.set", "n8n-nodes-base.httpRequest",
-                                               "n8n-nodes-base.code", "n8n-nodes-base.convertToFile", "n8n-nodes-base.splitOut",
-                                               "n8n-nodes-base.merge", "n8n-nodes-base.microsoftOutlook"}
+                                               "n8n-nodes-base.code", "n8n-nodes-base.convertToFile", "n8n-nodes-base.merge",
+                                               "n8n-nodes-base.microsoftOutlook"}
     for absent in ("management.azure.com", "sharepoint", "openai"):
         assert absent not in calls, absent
     assert mvp["settings"]["saveDataSuccessExecution"] == "none"
@@ -259,6 +322,9 @@ def run_mvp(mvp, inputs, n8n_version=""):
         ctx.eval(STUB)
         data[name] = [i["json"] for i in json.loads(ctx.eval("JSON.stringify((function(){\n" + code[name] + "\n})())"))]
 
+    run("Team projects")  # then one members call per team project, answered by the mock
+    data["List project members"] = [inputs["members"].get(i["id"], {"statusCode": 404, "headers": {}, "body": {}})
+                                    for i in data["Team projects"]]
     run("Resolve version")
     installed, s = data["Resolve version"][0]["installed"], inputs["sess"]
     data["GitHub release date"] = [n8n_response(s.get(f"{inputs['up']}/repos/n8n-io/n8n/releases/tags/n8n@{installed}"))]
@@ -267,7 +333,7 @@ def run_mvp(mvp, inputs, n8n_version=""):
     return data
 
 
-def test_mvp_simulated_run_matches_the_cli(mvp, inputs, catalog, policy):
+def test_mvp_simulated_run_matches_the_cli(mvp, inputs, catalog, policy, tmp_path):
     data = run_mvp(mvp, inputs)
     out = data["Build report"][0]
     py = analyze(copy.deepcopy(inputs["py"]["n8n"]), azure.empty(), inputs["py"]["version"], inputs["py"]["probes"], catalog,
@@ -284,7 +350,8 @@ def test_mvp_simulated_run_matches_the_cli(mvp, inputs, catalog, policy):
     assert out["email"]["subject"].startswith("n8n security review — Client Example SA (prod)")
     assert out["fileName"].startswith("n8n-security-review-prod-") and out["fileName"].endswith(".html")
     assert out["xlsxName"] == out["fileName"][:-5] + "-findings.xlsx"
-    assert len(out["rows"]) == len([f for f in py["findings"] if f["status"] in ("open", "accepted")])
+    assert builder.write_xlsx(py, tmp_path / "cli.xlsx")  # the emailed spreadsheet is the CLI's, sheet for sheet
+    assert open_xlsx(base64.b64decode(out["xlsx"])) == open_xlsx((tmp_path / "cli.xlsx").read_bytes())
     assert "findings spreadsheet is attached" in out["email"]["html"]
     assert not [s for s in ("ghp_FAKE", "AKIAFAKE", "xoxb-FAKE") if s in json.dumps(out)]
 
@@ -292,8 +359,7 @@ def test_mvp_simulated_run_matches_the_cli(mvp, inputs, catalog, policy):
 def test_mvp_emails_the_report_and_the_spreadsheet(mvp):
     by = {n["name"]: n for n in mvp["nodes"]}
     out = lambda a: [(c["node"], c["index"]) for c in mvp["connections"][a]["main"][0]]  # noqa: E731
-    assert out("Build report") == [("Report file", 0), ("One row per finding", 0)]
-    assert out("One row per finding") == [("Findings spreadsheet", 0)]
+    assert out("Build report") == [("Report file", 0), ("Findings spreadsheet", 0)]
     # the Outlook node attaches only its input item's files, so Merge brings both onto one item
     assert out("Report file") == [("Both files", 0)] and out("Findings spreadsheet") == [("Both files", 1)]
     assert out("Both files") == [("Email report", 0)]
@@ -301,24 +367,10 @@ def test_mvp_emails_the_report_and_the_spreadsheet(mvp):
     files = {by["Report file"]["parameters"]["binaryPropertyName"], by["Findings spreadsheet"]["parameters"]["binaryPropertyName"]}
     attached = {a["binaryPropertyName"] for a in by["Email report"]["parameters"]["additionalFields"]["attachments"]["attachments"]}
     assert files == attached == {"report", "findings"}
-    assert by["Findings spreadsheet"]["parameters"]["operation"] == "xlsx"
-    assert by["One row per finding"]["alwaysOutputData"] is True  # no finding still sends the email
-
-
-def test_spreadsheet_rows_match_the_cli_spreadsheet(js, inputs, catalog, policy, tmp_path):
-    openpyxl = pytest.importorskip("openpyxl")
-    _, py = run_py(inputs["py"], catalog, policy, False)
-    builder.write_xlsx(py, tmp_path / "findings.xlsx")
-    wb = openpyxl.load_workbook(tmp_path / "findings.xlsx")
-    cli = []
-    for sheet in ("Platform", "Workflows"):
-        header, *rows = list(wb[sheet].iter_rows(values_only=True))
-        cli += [{h: (v or "") for h, v in zip(header, r)} for r in rows]
-    assert js.call("findingRows", py) == cli
-    # workflow findings carry the email of the workflow's owner (from its personal project)
-    owners = {r["Scope"]: r["Owner"] for r in cli if r["Scope"] != "platform"}
-    assert owners == {"ZZ-TEST — Deliberately vulnerable fixture (DO NOT ACTIVATE)": "alice.martin@client.example",
-                      "Support assistant": "ADM-bob@client.example"}
+    # the Code node builds the workbook (several sheets) as base64; "toBinary" from 1.1 decodes base64
+    sheet = by["Findings spreadsheet"]
+    assert (sheet["parameters"]["operation"], sheet["parameters"]["sourceProperty"], sheet["typeVersion"]) == ("toBinary", "xlsx", 1.1)
+    assert convert_to_file(sheet, {"xlsx": "UEsDBA=="}) == b"PK\x03\x04"  # a zip, as an .xlsx is
 
 
 def test_mvp_version_from_config_comes_first(mvp, inputs):
@@ -441,6 +493,9 @@ def simulate(workflow, inputs, ai, history="[]", exceptions="[]", arm=None, ai_r
     data["ARM main app"], data["ARM worker app"] = arm or ([ok(inputs["main"])], [ok(inputs["worker"])])
     data["Read history"] = [{"text": history} if history is not None else {"error": "404 itemNotFound"}]
     data["Read exceptions"] = [{"text": exceptions}]
+    run("Team projects")  # then one members call per team project, answered by the mock
+    data["List project members"] = [inputs["members"].get(i["id"], {"statusCode": 404, "headers": {}, "body": {}})
+                                    for i in data["Team projects"]]
     run("Resolve version")
     installed, s = data["Resolve version"][0]["installed"], inputs["sess"]
     data["GitHub release date"] = [n8n_response(s.get(f"{inputs['up']}/repos/n8n-io/n8n/releases/tags/n8n@{installed}"))]
@@ -486,7 +541,7 @@ def test_simulated_run_keeps_history_and_applies_exceptions(workflow, inputs):
     assert render["historyOk"] and "since 2026-09-14" in render["html"]
     f = next(f for f in out["Score"][0]["result"]["findings"] if f["rule_id"] == "PLT-NET-005")
     assert f["status"] == "accepted"
-    assert any(r["Rule"] == "PLT-NET-005" and r["Status"] == "Accepted" for r in render["rows"])
+    assert any(r[4] == "PLT-NET-005" and r[7] == "Accepted" for r in open_xlsx(base64.b64decode(render["xlsx"]))["Platform"])
 
 
 def test_failed_ai_calls_leave_controls_not_assessed(workflow, inputs):

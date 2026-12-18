@@ -71,7 +71,9 @@ def build_context(n8n: dict, platform: dict, version: dict, probes: dict, catalo
         "edition": edition, "edition_source": edition_source,
         "queue_mode": queue_mode, "coverage": coverage,
         "users": users, "owners": owners,
-        "platform_owner": {"id": owners[0]["id"], "email": owners[0]["email"]} if owners else None,
+        # who answers for platform findings: the instance owner, then every active admin
+        "platform_contacts": ", ".join(u["email"] for u in owners + [u for u in users if u.get("role") == "global:admin"
+                                       and not u.get("disabled") and not u.get("is_pending")] if u.get("email")) or None,
         "workflows": n8n.get("workflows") or [], "credentials": n8n.get("credentials") or [],
         "variables": n8n.get("variables") or [], "community_packages": n8n.get("community_packages") or [],
         "azure": platform.get("azure") or {}, "exposure": exposure, "probes": probes or {},
@@ -706,7 +708,6 @@ def emit(C: dict, results: list[dict], catalog: dict, policy: dict, instance_id:
     by_id = {c["rule_id"]: c for c in catalog["controls"]}
     ladder = policy["severity"]["ladder"]
     cvss_map = policy["severity"].get("cvss_mapping") or {"critical": 9, "high": 7, "medium": 4, "low": 0}
-    owner = C["platform_owner"]
     findings = []
     for r in results:
         if r["status"] != "fail":
@@ -732,7 +733,7 @@ def emit(C: dict, results: list[dict], catalog: dict, policy: dict, instance_id:
             "detection": c["detection"], "confidence": "high", "evidence": r["evidence"],
             "impact": c["impact"], "remediation": c["remediation"], "doc_url": c["doc_url"],
             "owasp": c.get("owasp"),
-            "owner_email": owner["email"] if owner else None,
+            "owner_email": C["platform_contacts"],
         }
         for cd in C["contradictions"]:
             if cd["control_hint"] == r["rule_id"]:

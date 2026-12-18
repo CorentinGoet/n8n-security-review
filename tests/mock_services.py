@@ -23,6 +23,12 @@ PROJECTS = {  # as n8n's public API lists them today: no members; personal ones 
 }
 
 
+MEMBERS = {  # GET /projects/{id}/users, for the team project
+    "p-ops": [{"id": "u1", "email": "alice.martin@client.example", "role": "project:editor"},
+              {"id": "u2", "email": "ADM-bob@client.example", "role": "project:admin"}],
+}
+
+
 def _owned_by(pid):
     return [{"projectId": pid, "role": "workflow:owner", "project": PROJECTS[pid]}]
 
@@ -107,6 +113,9 @@ class N8n(BaseHTTPRequestHandler):
                 return self._send(200, {"data": _workflows(), "nextCursor": None})
             if sub in DATA:
                 return self._send(200, {"data": DATA[sub], "nextCursor": None})
+            m = re.fullmatch(r"/projects/([^/]+)/users", sub)
+            if m and m.group(1) in PROJECTS:
+                return self._send(200, {"data": MEMBERS.get(m.group(1), []), "nextCursor": None})
             return self._send(404, {"message": "not found"})
         return self._send(200, b"<html>n8n</html>", "text/html")
 
