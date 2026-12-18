@@ -25,6 +25,7 @@ from ..common import days_since, log, now_iso, parse_ts
 SEMVER = re.compile(r"(?<![\d.])(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?\b")  # also "v1.2.3", "n8n@1.2.3"
 FLOATING_TAGS = re.compile(r"^(latest|stable|next|beta|dev|main|master|nightly)$", re.I)
 ERROR_STATES = {"error", "crashed", "failed"}
+PERSONAL_PROJECT = re.compile(r"<([^<>\s]+@[^<>\s]+)>\s*$")
 LICENCE_HINT = re.compile(r"licen[cs]e|feature.*not.*(enabled|available)|upgrade", re.I)
 
 
@@ -162,13 +163,18 @@ def collect_inventory(api: N8nApi, window_days: int = 7, abandon_days: int = 90,
                          "members": members})
     by_project = {p["id"]: p for p in projects}
 
-    def owner_of(pid: str | None) -> str | None:
+    user_by_email = {str(u.get("email") or "").lower(): str(u.get("id")) for u in U["rows"] if u.get("email")}
+
+    def owner_of(pid: str | None, project: dict) -> str | None:
         p = by_project.get(str(pid)) if pid else None
-        if not p or not p["members"]:
-            return None
-        rel = next((m for m in p["members"]
-                    if re.search(r"personalOwner|project:admin", m["role"] or "")), p["members"][0])
-        return rel["user_id"]
+        if p and p["members"]:
+            rel = next((m for m in p["members"]
+                        if re.search(r"personalOwner|project:admin", m["role"] or "")), p["members"][0])
+            return rel["user_id"]
+        # The project listing no longer carries members. A personal project is named
+        # "First Last <email>" (or "<email>"), so its owner is the user with that email.
+        m = PERSONAL_PROJECT.search(project.get("name") or "") if project.get("type") == "personal" else None
+        return user_by_email.get(m.group(1).lower()) if m else None
 
     # ---- execution statistics
     cutoff = datetime.now(timezone.utc).timestamp() - window_days * 86400
@@ -189,7 +195,9 @@ def collect_inventory(api: N8nApi, window_days: int = 7, abandon_days: int = 90,
     workflows = []
     for w in W["rows"]:
         shared = w.get("shared") or []
-        pid = (shared[0].get("projectId") if shared else None) or w.get("projectId")
+        share = next((s for s in shared if s.get("role") == "workflow:owner"), shared[0] if shared else {})
+        project = share.get("project") or {}  # the owning project, as the workflow listing embeds it
+        pid = share.get("projectId") or w.get("projectId")
         proj = by_project.get(str(pid)) if pid else None
         a = agg.get(str(w.get("id")), {"last": None, "total": 0, "err": 0})
         workflows.append({
@@ -197,9 +205,9 @@ def collect_inventory(api: N8nApi, window_days: int = 7, abandon_days: int = 90,
             "name": w.get("name"),
             "active": w.get("active") is True,
             "project_id": str(pid) if pid else None,
-            "project_name": proj["name"] if proj else None,
-            "project_type": proj["type"] if proj else None,
-            "owner_user_id": owner_of(pid),
+            "project_name": proj["name"] if proj else project.get("name"),
+            "project_type": proj["type"] if proj else project.get("type"),
+            "owner_user_id": owner_of(pid, project),
             "version_id": w.get("versionId"),
             "created_at": w.get("createdAt"),
             "updated_at": w.get("updatedAt"),

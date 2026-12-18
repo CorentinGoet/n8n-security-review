@@ -315,6 +315,10 @@ def test_spreadsheet_rows_match_the_cli_spreadsheet(js, inputs, catalog, policy,
         header, *rows = list(wb[sheet].iter_rows(values_only=True))
         cli += [{h: (v or "") for h, v in zip(header, r)} for r in rows]
     assert js.call("findingRows", py) == cli
+    # workflow findings carry the email of the workflow's owner (from its personal project)
+    owners = {r["Scope"]: r["Owner"] for r in cli if r["Scope"] != "platform"}
+    assert owners == {"ZZ-TEST — Deliberately vulnerable fixture (DO NOT ACTIVATE)": "alice.martin@client.example",
+                      "Support assistant": "ADM-bob@client.example"}
 
 
 def test_mvp_version_from_config_comes_first(mvp, inputs):

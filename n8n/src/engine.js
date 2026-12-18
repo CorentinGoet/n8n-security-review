@@ -155,6 +155,7 @@ class Redactor {
 const SEMVER = /(?<![\d.])(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?\b/;
 const FLOATING_TAGS = /^(latest|stable|next|beta|dev|main|master|nightly)$/i;
 const ERROR_STATES = new Set(['error', 'crashed', 'failed']);
+const PERSONAL_PROJECT = /<([^<>\s]+@[^<>\s]+)>\s*$/;
 const LICENCE_HINT = /licen[cs]e|feature.*not.*(enabled|available)|upgrade/i;
 const SECRETISH = /(KEY|PASSWORD|PASSWD|SECRET|TOKEN|JWT|CREDENTIAL|CONNECTION_STRING)/i;
 const DRIFT_SENSITIVE = ['N8N_ENCRYPTION_KEY', 'N8N_BLOCK_ENV_ACCESS_IN_NODE', 'N8N_RUNNERS_ENABLED', 'N8N_RUNNERS_MODE',
@@ -209,10 +210,15 @@ function collectInventory(L, baseUrl, windowDays = 7, abandonDays = 90) {
       ({user_id: pyStr(or(get(m, 'userId'), get(or(get(m, 'user'), {}), 'id'))), role: get(m, 'role')})),
   }));
   const byProject = Object.fromEntries(projects.map((p) => [p.id, p]));
-  const ownerOf = (pid) => {
+  const userByEmail = Object.fromEntries(U.rows.filter((u) => get(u, 'email')).map((u) => [pyStr(u.email).toLowerCase(), pyStr(get(u, 'id'))]));
+  const ownerOf = (pid, project) => {
     const p = pid ? byProject[pyStr(pid)] : null;
-    if (!p || !p.members.length) return null;
-    return (p.members.find((m) => /personalOwner|project:admin/.test(m.role || '')) || p.members[0]).user_id;
+    if (p && p.members.length)
+      return (p.members.find((m) => /personalOwner|project:admin/.test(m.role || '')) || p.members[0]).user_id;
+    // The project listing no longer carries members. A personal project is named
+    // "First Last <email>" (or "<email>"), so its owner is the user with that email.
+    const m = project.type === 'personal' ? PERSONAL_PROJECT.exec(project.name || '') : null;
+    return m ? userByEmail[m[1].toLowerCase()] ?? null : null;
   };
 
   const cutoff = Date.now() - windowDays * 86400000;
@@ -228,13 +234,15 @@ function collectInventory(L, baseUrl, windowDays = 7, abandonDays = 90) {
 
   const workflows = W.rows.map((w) => {
     const shared = or(get(w, 'shared'), []);
-    const pid = or(shared.length ? get(shared[0], 'projectId') : null, get(w, 'projectId'));
+    const share = shared.find((s) => get(s, 'role') === 'workflow:owner') || shared[0] || {};
+    const project = or(get(share, 'project'), {}); // the owning project, as the workflow listing embeds it
+    const pid = or(get(share, 'projectId'), get(w, 'projectId'));
     const proj = pid ? byProject[pyStr(pid)] : null;
     const a = agg[pyStr(get(w, 'id'))] || {last: null, total: 0, err: 0};
     return {
       id: pyStr(get(w, 'id')), name: get(w, 'name'), active: get(w, 'active') === true,
-      project_id: pid ? pyStr(pid) : null, project_name: proj ? proj.name : null, project_type: proj ? proj.type : null,
-      owner_user_id: ownerOf(pid), version_id: get(w, 'versionId'), created_at: get(w, 'createdAt'),
+      project_id: pid ? pyStr(pid) : null, project_name: proj ? proj.name : get(project, 'name'),
+      project_type: proj ? proj.type : get(project, 'type'), owner_user_id: ownerOf(pid, project), version_id: get(w, 'versionId'), created_at: get(w, 'createdAt'),
       updated_at: get(w, 'updatedAt'),
       shared_with: shared.map((s) => ({project_id: pyStr(get(s, 'projectId')), role: get(s, 'role')})),
       nodes: or(get(w, 'nodes'), []), connections: or(get(w, 'connections'), {}),

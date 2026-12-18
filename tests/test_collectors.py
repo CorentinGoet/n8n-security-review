@@ -189,6 +189,35 @@ def test_inventory_derives_ownership_stats_and_credential_usage():
     assert inv["coverage"]["exec_stats"] == "full"
 
 
+def test_workflow_owner_from_the_personal_project_name():
+    # today's /projects lists no members; a personal project is named "First Last <email>" or "<email>"
+    users = [{"id": "u1", "email": "Alice.Martin@x.example", "role": "global:owner"}, {"id": "u2", "email": "bob@x.example"}]
+
+    def owned(pid, name, type_, role="workflow:owner"):
+        return [{"projectId": pid, "role": role, "project": {"id": pid, "name": name, "type": type_}}]
+    inv = inventory(**{"/users": users, "/projects": [], "/workflows": [
+        {"id": "w1", "shared": owned("p1", "Alice Martin <alice.martin@x.example>", "personal")},  # email case differs
+        {"id": "w2", "shared": owned("p2", "<bob@x.example>", "personal")},
+        {"id": "w3", "shared": owned("p3", "Operations <ops@x.example>", "team")},                 # a team is not a person
+        {"id": "w4", "shared": owned("p4", "Ghost <ghost@x.example>", "personal")},                # no such user
+        {"id": "w5", "shared": owned("p9", "<bob@x.example>", "personal", "workflow:editor")
+                               + owned("p1", "Alice Martin <alice.martin@x.example>", "personal")}]})
+    got = {w["id"]: (w["owner_user_id"], w["project_name"], w["project_type"]) for w in inv["workflows"]}
+    assert got == {"w1": ("u1", "Alice Martin <alice.martin@x.example>", "personal"),
+                   "w2": ("u2", "<bob@x.example>", "personal"),
+                   "w3": (None, "Operations <ops@x.example>", "team"),
+                   "w4": (None, "Ghost <ghost@x.example>", "personal"),
+                   "w5": ("u1", "Alice Martin <alice.martin@x.example>", "personal")}  # the owner share, not the first
+
+
+def test_project_members_still_win_when_the_listing_has_them():
+    inv = inventory(**{"/users": [{"id": "u1", "email": "a@x"}, {"id": "u2", "email": "b@x"}],
+                       "/projects": [{"id": "p1", "name": "<a@x>", "type": "personal", "relations": [{"userId": "u2", "role": "project:personalOwner"}]}],
+                       "/workflows": [{"id": "w1", "shared": [{"projectId": "p1", "role": "workflow:owner",
+                                                               "project": {"id": "p1", "name": "<a@x>", "type": "personal"}}]}]})
+    assert inv["workflows"][0]["owner_user_id"] == "u2"
+
+
 # --------------------------------------------------------------------------- probes
 @pytest.fixture(scope="module")
 def mock_n8n():

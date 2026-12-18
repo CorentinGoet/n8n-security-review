@@ -16,14 +16,25 @@ HERE = Path(__file__).parent
 AI_REQUESTS: list[str] = []
 
 
+PROJECTS = {  # as n8n's public API lists them today: no members; personal ones are named "First Last <email>"
+    "p-alice": {"id": "p-alice", "name": "Alice Martin <alice.martin@client.example>", "type": "personal"},
+    "p-bob": {"id": "p-bob", "name": "<adm-bob@client.example>", "type": "personal"},
+    "p-ops": {"id": "p-ops", "name": "Operations", "type": "team"},
+}
+
+
+def _owned_by(pid):
+    return [{"projectId": pid, "role": "workflow:owner", "project": PROJECTS[pid]}]
+
+
 def _workflows():
     fx = json.loads((HERE / "fixture-vulnerable-workflow.json").read_text(encoding="utf-8"))
     vuln = {"id": "wf-vuln", "name": fx["name"], "active": True, "nodes": fx["nodes"],
             "connections": fx["connections"], "settings": fx["settings"], "pinData": fx["pinData"],
-            "createdAt": "2026-06-01T00:00:00Z", "shared": [{"projectId": "p-ops", "role": "workflow:owner"}]}
+            "createdAt": "2026-06-01T00:00:00Z", "shared": _owned_by("p-alice")}
     clean = {"id": "wf-clean", "name": "Nightly CRM sync", "active": True,
              "settings": {"executionOrder": "v1", "errorWorkflow": "wf-err"}, "pinData": {},
-             "shared": [{"projectId": "p-ops", "role": "workflow:owner"}],
+             "shared": _owned_by("p-ops"),
              "nodes": [{"id": "a", "name": "Schedule", "type": "n8n-nodes-base.scheduleTrigger", "parameters": {}},
                        {"id": "b", "name": "Fetch", "type": "n8n-nodes-base.httpRequest",
                         "parameters": {"url": "https://api.crm.example/v2/contacts"},
@@ -33,7 +44,7 @@ def _workflows():
                              "Fetch": {"main": [[{"node": "Shape", "type": "main", "index": 0}]]}}}
     bot = {"id": "wf-bot", "name": "Support assistant", "active": True,
            "settings": {"executionOrder": "v1"}, "pinData": {},
-           "shared": [{"projectId": "p-cx", "role": "workflow:owner"}],
+           "shared": _owned_by("p-bob"),
            "nodes": [{"id": "t", "name": "Chat", "type": "@n8n/n8n-nodes-langchain.chatTrigger",
                       "parameters": {"public": True, "authentication": "none"}},
                      {"id": "ag", "name": "Agent", "type": "@n8n/n8n-nodes-langchain.agent", "parameters": {}},
@@ -52,8 +63,7 @@ DATA = {
          "mfaEnabled": True, "createdAt": "2025-02-10T00:00:00Z"},
         {"id": "u3", "email": "carol@client.example", "role": "global:member", "isPending": True,
          "createdAt": "2026-01-05T00:00:00Z"}],
-    "/projects": [{"id": "p-ops", "name": "Operations", "type": "team", "relations": [{"userId": "u1", "role": "project:admin"}]},
-                  {"id": "p-cx", "name": "Customer experience", "type": "team", "relations": [{"userId": "u2", "role": "project:admin"}]}],
+    "/projects": list(PROJECTS.values()),
     "/credentials": [{"id": "cred-crm", "name": "CRM", "type": "httpHeaderAuth", "shared": [{"projectId": "p-ops"}]},
                      {"id": "cred-old", "name": "Legacy FTP", "type": "ftp", "shared": [{"projectId": "p-ops"}]}],
     "/executions": [{"id": i, "workflowId": "wf-vuln" if i % 2 else "wf-clean",
