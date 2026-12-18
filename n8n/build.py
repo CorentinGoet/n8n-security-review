@@ -103,9 +103,9 @@ const result = stage2(stage1(n8n, emptyPlatform(), version, probes, catalog, pol
 result.meta.ai.reason = 'not part of this workflow';
 result.exec_summary.text = templateSummary(result.exec_summary.facts);
 result.exec_summary.source = 'template';
-const date = result.meta.generated_at.slice(0, 10);
-return [{json: {html: render(result, catalog), fileName: `n8n-security-review-${cfg.instanceId}-${date}.html`,
-                email: email(result, null), score: result.scores.global.score}}];
+const base = `n8n-security-review-${cfg.instanceId}-${result.meta.generated_at.slice(0, 10)}`;
+return [{json: {html: render(result, catalog), fileName: `${base}.html`, xlsxName: `${base}-findings.xlsx`,
+                rows: findingRows(result), email: email(result, null), score: result.scores.global.score}}];
 """
 
 SCORE = ONE + """const {catalog, policy} = one('Catalog & policy');
@@ -270,28 +270,41 @@ def instance_probes(x) -> list:
     ]
 
 
-def report_file(pos):
+def report_file(pos, binary="data"):
     # Version 1 on purpose: from 1.1, "toBinary" ignores dataIsBase64 and always decodes base64, which
     # turned the HTML into a 14-byte file. Version 1 writes the string as UTF-8 with our MIME type.
     return node("Report file", "n8n-nodes-base.convertToFile", 1, {"operation": "toBinary", "sourceProperty": "html",
+                "binaryPropertyName": binary,
                 "options": {"dataIsBase64": False, "fileName": "={{ $json.fileName }}", "mimeType": "text/html"}}, pos)
 
 
-def email_report(source, pos):
-    """Outlook email to Config.recipients, with the report file attached; subject and body from `source`."""
+def findings_spreadsheet(source, pos, binary="data"):
+    """findings.xlsx from the `rows` of `source`: one item per row, then one file. Returns both node names."""
+    rows = node("One row per finding", "n8n-nodes-base.splitOut", 1, {"fieldToSplitOut": "rows", "options": {}}, pos,
+                alwaysOutputData=True)  # no finding still makes a (blank) spreadsheet, so the run carries on
+    xlsx = node("Findings spreadsheet", "n8n-nodes-base.convertToFile", 1.1, {"operation": "xlsx", "binaryPropertyName": binary,
+                "options": {"fileName": "={{ $('" + source + "').first().json.xlsxName }}", "sheetName": "Findings", "headerRow": True}},
+                (pos[0] + 220, pos[1]))
+    chain(rows, xlsx)
+    return rows, xlsx
+
+
+def email_report(source, pos, files=("data",)):
+    """Outlook email to Config.recipients, with `files` (binary properties) attached; subject and body from `source`."""
     return node("Email report", "n8n-nodes-base.microsoftOutlook", 2, {
         "resource": "message", "operation": "send", "toRecipients": "={{ " + CFG + ".recipients }}",
         "subject": "={{ $('" + source + "').first().json.email.subject }}", "bodyContent": "={{ $('" + source + "').first().json.email.html }}",
-        "additionalFields": {"bodyContentType": "html", "attachments": {"attachments": [{"binaryPropertyName": "data"}]}}}, pos)
+        "additionalFields": {"bodyContentType": "html",
+                             "attachments": {"attachments": [{"binaryPropertyName": f} for f in files]}}}, pos)
 
 
 def workflow(name) -> dict:
     connections: dict = {}
-    for a, b, out in edges:
+    for a, b, out, *into in edges:  # into: the target's input, for nodes with several (Merge)
         outs = connections.setdefault(a, {"main": []})["main"]
         while len(outs) <= out:
             outs.append([])
-        outs[out].append({"node": b, "type": "main", "index": 0})
+        outs[out].append({"node": b, "type": "main", "index": into[0] if into else 0})
     for model, root in ai_edges:
         connections[model] = {"ai_languageModel": [[{"node": root, "type": "ai_languageModel", "index": 0}]]}
     return {
@@ -331,9 +344,16 @@ def build_mvp() -> dict:
           *instance_probes(x),
           *version_checks(x, with_arm=False),
           code("Build report", engine_source() + "\n" + report_source() + "\n"
-               + f"const CATALOG = {embed(catalog)}, POLICY = {embed(policy)};\n" + MVP_REPORT, (next(x), 0)),
-          report_file((next(x), 0)),
-          email_report("Build report", (next(x), 0)))
+               + f"const CATALOG = {embed(catalog)}, POLICY = {embed(policy)};\n" + MVP_REPORT, (next(x), 0)))
+    # Two files, one email: the Outlook node attaches only the files of its input item, so Merge puts
+    # the report (binary "report") and the spreadsheet (binary "findings") on one item.
+    rx = next(x)
+    chain("Build report", report_file((rx, -120), binary="report"))
+    rows, xlsx = findings_spreadsheet("Build report", (rx, 120), binary="findings")
+    chain("Build report", rows)
+    node("Both files", "n8n-nodes-base.merge", 3.2, {"mode": "combine", "combineBy": "combineByPosition", "options": {}}, (rx + 440, 0))
+    edges.extend([("Report file", "Both files", 0, 0), (xlsx, "Both files", 0, 1)])
+    chain("Both files", email_report("Build report", (rx + 660, 0), files=("report", "findings")))
     return workflow("n8n security review (MVP)")
 
 
@@ -387,9 +407,7 @@ def build() -> dict:
     report_file((rx + 220, -200))
     sharepoint("Upload report", (rx + 440, -300), "upload", fileName="={{ $('Render').first().json.fileName }}", fileContents="data")
     email_report("Render", (rx + 440, -120))
-    node("One row per finding", "n8n-nodes-base.splitOut", 1, {"fieldToSplitOut": "rows", "options": {}}, (rx + 220, 40))
-    node("Findings spreadsheet", "n8n-nodes-base.convertToFile", 1.1, {"operation": "xlsx", "options": {
-        "fileName": "={{ $('Render').first().json.xlsxName }}", "sheetName": "Findings", "headerRow": True}}, (rx + 440, 40))
+    findings_spreadsheet("Render", (rx + 220, 40))
     sharepoint("Upload findings", (rx + 660, 40), "upload", fileName="={{ $('Render').first().json.xlsxName }}", fileContents="data")
     if_true("History readable?", "={{ $json.historyOk }}", (rx + 220, 220))
     node("History file", "n8n-nodes-base.convertToFile", 1.1, {"operation": "toText", "sourceProperty": "historyJson",
@@ -397,7 +415,8 @@ def build() -> dict:
     sharepoint("Upload history", (rx + 660, 200), "upload", fileName="history.json", fileContents="data")
     chain("Render", "Report file", "Upload report")
     chain("Report file", "Email report")
-    chain("Render", "One row per finding", "Findings spreadsheet", "Upload findings")
+    chain("Render", "One row per finding")
+    chain("Findings spreadsheet", "Upload findings")
     chain("Render", "History readable?", "History file", "Upload history")
     return workflow("n8n security review (weekly)")
 

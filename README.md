@@ -153,8 +153,9 @@ envelopes, findings, scores and AI prompts, and a byte-identical report.
 
 **MVP.** `n8n/n8n-security-review-mvp.json` is the smallest useful version: a manual trigger, the
 n8n API calls and the probes against the instance's own URL, the version checks (*Resolve
-version*, *GitHub release date*, *OSV advisories*), one *Build report* node, and the report emailed
-to `recipients`. No Azure, no AI, no SharePoint history. It needs two credentials, *n8n API* on the
+version*, *GitHub release date*, *OSV advisories*), one *Build report* node, and an email to
+`recipients` with two attachments: the HTML report and the findings spreadsheet (the CLI's
+`findings.xlsx` columns, on one sheet). No Azure, no AI, no SharePoint history. It needs two credentials, *n8n API* on the
 *List …* and *Security audit* nodes and *Microsoft Outlook OAuth2* on *Email report*, and the
 **Config** node filled in (client name, instance id, public URL, recipients). The
 environment-dependent and AI-only controls are reported as not assessed.

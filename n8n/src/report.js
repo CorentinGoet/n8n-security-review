@@ -374,7 +374,7 @@ function email(result, runs) {
 <p>Open findings: ${result.stats.open_total}${prev ? ` <span style="color:#565273">(${signed(result.stats.open_total - prev.open_total)} since ${escHtml(prev.run_at.slice(0, 10))})</span>` : ''}</p>
 <ul>${SEV_ORDER_R.map((sv) => `<li>${cap1(sv)}: ${sev[sv]}${delta(sv)}</li>`).join('')}</ul>
 ${top ? `<p>Highest-severity findings:</p><ol>${top}</ol>` : ''}
-<p>The full report is attached (open it in a browser).${runs ? ' The findings spreadsheet and the run history are in the SharePoint review folder.' : ''}</p>
+<p>The full report is attached (open it in a browser).${runs ? ' The findings spreadsheet and the run history are in the SharePoint review folder.' : ' The findings spreadsheet is attached too, as a working base for the teams fixing them.'}</p>
 <p style="color:#565273;font-size:12px">Confidential — describes exploitable weaknesses in a production system. ${g.not_assessed} control point(s) could not be assessed and are not evidence of compliance.</p>
 </div>`;
   return {subject, html};

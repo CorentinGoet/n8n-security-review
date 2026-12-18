@@ -210,15 +210,16 @@ def test_mvp_file_is_up_to_date(mvp):
 
 def test_mvp_is_one_manual_chain_on_the_instance_alone(mvp, catalog, policy):
     names = [n["name"] for n in mvp["nodes"]]
+    collect = names[:names.index("Build report") + 1]
     assert mvp["nodes"][0]["type"] == "n8n-nodes-base.manualTrigger"
-    assert all(mvp["connections"][a]["main"] == [[{"node": b, "type": "main", "index": 0}]] for a, b in zip(names, names[1:]))
-    assert names[-2:] == ["Report file", "Email report"]
+    assert all(mvp["connections"][a]["main"] == [[{"node": b, "type": "main", "index": 0}]] for a, b in zip(collect, collect[1:]))
+    assert collect[-4:-1] == ["Resolve version", "GitHub release date", "OSV advisories"]  # the version checks
     calls = json.dumps([n for n in mvp["nodes"] if n["type"] != "n8n-nodes-base.code"]).lower()  # what the nodes reach
     assert {n["type"] for n in mvp["nodes"]} == {"n8n-nodes-base.manualTrigger", "n8n-nodes-base.set", "n8n-nodes-base.httpRequest",
-                                               "n8n-nodes-base.code", "n8n-nodes-base.convertToFile", "n8n-nodes-base.microsoftOutlook"}
+                                               "n8n-nodes-base.code", "n8n-nodes-base.convertToFile", "n8n-nodes-base.splitOut",
+                                               "n8n-nodes-base.merge", "n8n-nodes-base.microsoftOutlook"}
     for absent in ("management.azure.com", "sharepoint", "openai"):
         assert absent not in calls, absent
-    assert names[-6:-3] == ["Resolve version", "GitHub release date", "OSV advisories"]  # the version checks
     assert mvp["settings"]["saveDataSuccessExecution"] == "none"
     assert self_audit(mvp, catalog, policy) == only_tls_findings(mvp)
 
@@ -282,7 +283,38 @@ def test_mvp_simulated_run_matches_the_cli(mvp, inputs, catalog, policy):
     assert "Evolution across runs" not in out["html"] and "SharePoint" not in out["email"]["html"]
     assert out["email"]["subject"].startswith("n8n security review — Client Example SA (prod)")
     assert out["fileName"].startswith("n8n-security-review-prod-") and out["fileName"].endswith(".html")
+    assert out["xlsxName"] == out["fileName"][:-5] + "-findings.xlsx"
+    assert len(out["rows"]) == len([f for f in py["findings"] if f["status"] in ("open", "accepted")])
+    assert "findings spreadsheet is attached" in out["email"]["html"]
     assert not [s for s in ("ghp_FAKE", "AKIAFAKE", "xoxb-FAKE") if s in json.dumps(out)]
+
+
+def test_mvp_emails_the_report_and_the_spreadsheet(mvp):
+    by = {n["name"]: n for n in mvp["nodes"]}
+    out = lambda a: [(c["node"], c["index"]) for c in mvp["connections"][a]["main"][0]]  # noqa: E731
+    assert out("Build report") == [("Report file", 0), ("One row per finding", 0)]
+    assert out("One row per finding") == [("Findings spreadsheet", 0)]
+    # the Outlook node attaches only its input item's files, so Merge brings both onto one item
+    assert out("Report file") == [("Both files", 0)] and out("Findings spreadsheet") == [("Both files", 1)]
+    assert out("Both files") == [("Email report", 0)]
+    assert by["Both files"]["parameters"]["combineBy"] == "combineByPosition"
+    files = {by["Report file"]["parameters"]["binaryPropertyName"], by["Findings spreadsheet"]["parameters"]["binaryPropertyName"]}
+    attached = {a["binaryPropertyName"] for a in by["Email report"]["parameters"]["additionalFields"]["attachments"]["attachments"]}
+    assert files == attached == {"report", "findings"}
+    assert by["Findings spreadsheet"]["parameters"]["operation"] == "xlsx"
+    assert by["One row per finding"]["alwaysOutputData"] is True  # no finding still sends the email
+
+
+def test_spreadsheet_rows_match_the_cli_spreadsheet(js, inputs, catalog, policy, tmp_path):
+    openpyxl = pytest.importorskip("openpyxl")
+    _, py = run_py(inputs["py"], catalog, policy, False)
+    builder.write_xlsx(py, tmp_path / "findings.xlsx")
+    wb = openpyxl.load_workbook(tmp_path / "findings.xlsx")
+    cli = []
+    for sheet in ("Platform", "Workflows"):
+        header, *rows = list(wb[sheet].iter_rows(values_only=True))
+        cli += [{h: (v or "") for h, v in zip(header, r)} for r in rows]
+    assert js.call("findingRows", py) == cli
 
 
 def test_mvp_version_from_config_comes_first(mvp, inputs):
