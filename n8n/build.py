@@ -107,7 +107,7 @@ return [{json: {state, queue: queue.map((q) => ({...q, system: q.system + REVIEW
 MVP_REPORT = ONE + "const catalog = CATALOG, policy = POLICY;\n" + COLLECT + VERSION + """
 const o = {instanceId: cfg.instanceId, clientName: cfg.clientName, admPattern: cfg.admPattern || null,
            edition: cfg.edition === 'auto' ? null : cfg.edition, vantage: cfg.vantage || 'internal',
-           internalDomains: [], aiRequested: false, aiConfigured: false, exceptions: []};
+           internalDomains: [], aiRequested: false, aiConfigured: false, exceptions: [], ignore: cfg.ignoreControls};
 const result = stage2(stage1(n8n, emptyPlatform(), version, probes, catalog, policy, o), [], n8n, version, catalog, policy, o);
 result.meta.ai.reason = 'not part of this workflow';
 result.exec_summary.text = templateSummary(result.exec_summary.facts);
@@ -123,7 +123,7 @@ const responses = $('AI review').isExecuted ? $('AI review').all().map((i) => i.
 const ex = one('Read exceptions');
 const exceptions = ex.text !== undefined ? JSON.parse(ex.text) : []; // a malformed file stops the run rather than dropping accepted risks
 const result = stage2({...a.state, queue: a.queue}, responses, {meta: a.n8nMeta}, a.version, catalog, policy,
-  {instanceId: cfg.instanceId, clientName: cfg.clientName, exceptions, vantage: cfg.vantage || 'internal'});
+  {instanceId: cfg.instanceId, clientName: cfg.clientName, exceptions, vantage: cfg.vantage || 'internal', ignore: cfg.ignoreControls});
 return [{json: {result, templateSummary: templateSummary(result.exec_summary.facts),
                 summary: summaryPrompt(result.exec_summary.facts), aiEnabled: result.meta.ai.enabled}}];
 """
@@ -436,12 +436,13 @@ CONFIG = {
     "recipients": "secops@client.example",
     "azure": {"subscriptionId": "", "resourceGroup": "", "mainApp": "", "workerApp": "", "apiVersion": "2024-03-01"},
     "ai": {"enabled": True, "deployment": ""},
-    "internalDomains": [], "edition": "auto", "admPattern": "", "n8nVersion": "", "vantage": "internal",
+    "internalDomains": [], "edition": "auto", "admPattern": "", "n8nVersion": "", "ignoreControls": [], "vantage": "internal",
 }
 
 
 MVP_CONFIG = {"clientName": "Client SA", "instanceId": "prod", "instanceUrl": "https://n8n.client.example",
-              "recipients": "secops@client.example", "edition": "auto", "admPattern": "", "n8nVersion": ""}
+              "recipients": "secops@client.example", "edition": "auto", "admPattern": "", "n8nVersion": "",
+              "ignoreControls": []}
 
 
 if __name__ == "__main__":

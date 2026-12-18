@@ -44,30 +44,57 @@ def test_nothing_assessed_is_not_scored(policy):
 def test_a_finding_only_fails_its_own_scope(policy):
     # regression: matching on rule alone failed the same control in every workflow
     res = [result("B", "fail", "w1"), result("B", "fail", "w2")]
-    s = scoring.score_scope(res, [finding("B", "low", "w2")], policy, CATALOG)
-    assert (s["pass"], s["fail"]) == (1, 1)
+    w1 = scoring.score_scope(res[:1], [finding("B", "low", "w2")], policy, CATALOG)
+    w2 = scoring.score_scope(res[1:], [finding("B", "low", "w2")], policy, CATALOG)
+    assert (w1["pass"], w1["fail"], w2["pass"], w2["fail"]) == (1, 0, 0, 1)
+
+
+def test_a_control_point_counts_once_and_fails_if_it_fails_anywhere(policy):
+    # 100 workflows pass B and one fails it: B is one failing control point, not 100 passes against 1 failure
+    res = [result("A", "pass")] + [result("B", "pass", f"w{i}") for i in range(100)] + [result("B", "fail", "x")]
+    s = scoring.score_scope(res, [finding("B", "low", "x")], policy, CATALOG)
+    assert (s["pass"], s["fail"]) == (1, 1) and s["score"] == round(100 * 10 / 11, 1)
+    # at the worst severity found on any scope
+    fs = [finding("B", "low", "x"), finding("B", "critical", "y")]
+    s = scoring.score_scope(res + [result("B", "fail", "y")], fs, policy, CATALOG)
+    assert s["score"] == 50.0
+
+
+def test_assessed_somewhere_beats_not_assessed_elsewhere(policy):
+    s = scoring.score_scope([result("A", "not_assessed", "w1"), result("A", "pass", "w2"), result("B", "not_assessed")],
+                            [], policy, CATALOG)
+    assert (s["pass"], s["fail"], s["not_assessed"], s["score"]) == (1, 0, 1, 100.0)
 
 
 def test_open_critical_holds_the_band_but_not_the_number(policy):
-    res = [result("A", "pass")] + [result("B", "pass", f"w{i}") for i in range(100)] + [result("B", "fail", "x")]
-    s = scoring.score_scope(res, [finding("B", "critical", "x")], policy, CATALOG)
+    cat = {**CATALOG, **{f"P{i}": {"severity": "critical", "category": "X"} for i in range(30)}}
+    res = [result(f"P{i}", "pass") for i in range(30)] + [result("B", "fail", "x")]
+    s = scoring.score_scope(res, [finding("B", "critical", "x")], policy, cat)
     assert s["score"] > 85
     assert s["band"] == "needs_attention" and s["cap_reason"] == "1 open critical finding"
 
 
-def test_global_score_composition_and_cap(policy, catalog):
+def test_overall_score_counts_every_control_point_once_and_caps(policy, catalog):
     plat = [{"rule_id": "PLT-NET-005", "status": "pass", "scope_id": "platform"}]
-    wf = [{"rule_id": "WF-CFG-005", "status": "fail", "scope_id": "w1"},
+    wf = [{"rule_id": "WF-EXP-004", "status": "fail", "scope_id": "w1"},
           {"rule_id": "WF-EXP-001", "status": "pass", "scope_id": "w1"}]
-    f = finding("WF-CFG-005", "critical", "w1")
+    f = finding("WF-EXP-004", "critical", "w1")
     graphs = [{"id": "w1", "name": "W", "node_count": 1, "untrusted_trigger_types": [], "reaches_dangerous_node": False}]
     out = scoring.score(plat, wf, [f], graphs, catalog, policy)
     g, p, w = out["scores"]["global"], out["scores"]["platform"], out["scores"]["workflows"]
-    assert g["score"] == round(p["score"] * 0.5 + w["score"] * 0.5, 1)
-    assert g["cap_reason"] == "1 open critical finding on the instance"
+    # three control points: PLT-NET-005 and WF-EXP-001 pass, WF-EXP-004 fails at critical
+    W = policy["severity"]["weights"]
+    ok = W[catalog_sev(catalog, "PLT-NET-005")] + W[catalog_sev(catalog, "WF-EXP-001")]
+    assert g["score"] == round(100 * ok / (ok + W["critical"]), 1)
+    assert (g["pass"], g["fail"]) == (p["pass"] + w["pass"], p["fail"] + w["fail"]) == (2, 1)
+    assert g["score"] == 50.0 and g["cap_reason"] is None  # already below the band a critical finding caps to
     assert out["stats"]["open_by_severity"]["critical"] == 1
     assert out["per_workflow"][0]["findings"]["by_severity"] == {"critical": 1}
-    assert out["stats"]["top_findings"][0]["rule_id"] == "WF-CFG-005"
+    assert out["stats"]["top_findings"][0]["rule_id"] == "WF-EXP-004"
+
+
+def catalog_sev(catalog, rule):
+    return next(c["severity"] for c in catalog["controls"] if c["rule_id"] == rule)
 
 
 def test_global_falls_back_to_the_only_scored_scope(policy, catalog):

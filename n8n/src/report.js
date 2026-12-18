@@ -138,6 +138,7 @@ function findingCard(f) {
     <span class="muted mono">${escHtml(f.rule_id)}</span></div>
     <h4>${escHtml(f.title)}</h4><div class="loc">${loc}</div>
     ${flags.length ? '<div class="flags">' + flags.join('') + '</div>' : ''}</header>
+  ${f.background ? '<p class="about">' + escHtml(f.background) + '</p>' : ''}
   <div class="f-body">
     <div class="f-sec"><div class="f-k">Current configuration</div>${evidenceHtml(f.evidence || {}) || '<p class="muted">See the control condition.</p>'}</div>
     <div class="f-sec"><div class="f-k">Impact</div><p>${escHtml(f.impact)}</p></div>
@@ -248,6 +249,8 @@ function render(result, catalog, runs = null, historyNote = null) {
     ['Licence edition', `${escHtml(m.edition)} <span class='muted'>— ${escHtml(m.edition_source)}</span>`],
     ['Platform configuration', escHtml(m.platform_source)],
     ['Probe vantage point', escHtml(m.vantage)],
+    ['Control points excluded', ((m.ignored || []).map((i) => `<code>${escHtml(i.rule_id)}</code> ${escHtml(i.title)}`).join('; ') || 'None')
+      + ((m.ignored_unknown || []).length ? ` <span class='muted'>— not in the catalog, so nothing was excluded for: ${escHtml(m.ignored_unknown.join(', '))}</span>` : '')],
     ['AI-assisted review', aiLine],
     ['Redaction', `${m.redaction.values_redacted} secret value(s) replaced in this report`
       + (ai.enabled ? `; ${m.redaction.ai_values_redacted} value(s) — secrets, addresses and internal hosts — replaced before any content was sent to the AI service` : '')],
@@ -319,7 +322,7 @@ function render(result, catalog, runs = null, historyNote = null) {
 <section id="workflows">
   <div class="eyebrow">03</div><h2>Workflow security</h2>
   <p class="lede">Each workflow is analysed as a graph: a node reachable from an untrusted trigger is graded higher than the same node behind a schedule.</p>
-  ${scorePanel('Workflow score, pooled across all workflows', s.workflows, scoredOpen.filter((f) => f.scope_type === 'workflow'))}
+  ${scorePanel('Workflow score: control points passing in every workflow', s.workflows, scoredOpen.filter((f) => f.scope_type === 'workflow'))}
   <div class="card"><div class="eyebrow">Ranking</div><h3 class="h3-sm">Workflows, lowest score first</h3>
     <div class="tw"><table class="tbl"><thead><tr><th>Workflow</th><th>Score</th><th>Grade</th><th>Open findings</th><th>Untrusted trigger</th></tr></thead>
     <tbody>${wfRows || '<tr><td colspan="5" class="empty">No workflow.</td></tr>'}</tbody></table></div></div>
@@ -332,7 +335,7 @@ function render(result, catalog, runs = null, historyNote = null) {
     ${failed ? '<p class="note-sm">Endpoints that could not be read: </p><ul class="small">' + failed + '</ul>' : ''}</div>
   ${advRows ? '<div class="card"><h3 class="h3-sm">Security advisories affecting the installed version</h3><div class="tw"><table class="tbl"><thead><tr><th>Severity</th><th>Advisory</th><th>CVE</th><th>CVSS</th><th>Summary</th><th>Fixed in</th></tr></thead><tbody>' + advRows + '</tbody></table></div>' + (adv.min_safe_version ? `<p class='note-sm'>The lowest release clearing every listed advisory is <strong>${escHtml(adv.min_safe_version)}</strong>.</p>` : '') + '</div>' : ''}
   <div class="card"><h3 class="h3-sm">How the score works</h3><div class="prose small">
-    <p>Each control is a point, weighted by the severity of what it detects (critical 10, high 5, medium 2, low 1). A control fails when it has at least one open finding in its scope; its weight then uses the finding's effective severity. The score is the weighted share of assessed controls that pass. The overall score combines platform and workflows ${Math.trunc(s.global.composition.platform * 100)}/${Math.trunc(s.global.composition.workflows * 100)}.</p>
+    <p>The score is the share of control points that pass, weighted by the severity of what they detect (critical 10, high 5, medium 2, low 1). Each control point counts once, however many workflows it is checked on: it fails as soon as it has an open finding on the platform or on at least one workflow, and its weight then uses the worst effective severity found. The overall score applies this to every control point of the catalog; the platform and workflow scores to their own control points, and each workflow's score to that workflow alone.</p>
     <p>Controls that could not be assessed are excluded from both sides of the calculation: they neither help nor hurt the score, and they are not evidence of compliance. While a critical finding is open, the grade is capped at <em>Needs attention</em> whatever the arithmetic says.</p>
     <p>Severity is contextual in the workflows: node types able to run code, commands, SQL or file operations are graded higher when data from an untrusted trigger (webhook, form, chat, MCP, email, or an unrestricted sub-workflow call) can reach them.</p></div></div>
   ${naRows ? '<details class="card"><summary><h3 class="h3-sm">Control points not assessed (' + naCount + ')</h3></summary><div class="tw"><table class="tbl"><thead><tr><th>Control</th><th>Title</th><th>Scope</th><th>Reason</th></tr></thead><tbody>' + naRows + '</tbody></table></div></details>' : ''}
@@ -352,8 +355,24 @@ function render(result, catalog, runs = null, historyNote = null) {
 
 // --------------------------------------------------------------------------- spreadsheet and email
 // Same layout as builder.workbook_sheets() in the CLI; tests/test_n8n_workflow.py compares the two files.
-const FINDING_HEADER = ['Vulnerability title', 'Vulnerability type', 'Scope', 'Severity', 'Rule', 'Node', 'Owner', 'Status', 'Comment'];
-const FINDING_WIDTHS = [58, 30, 30, 11, 14, 28, 30, 13, 40];
+const FINDING_HEADER = ['Vulnerability title', 'Vulnerability type', 'Scope', 'Severity', 'Rule', 'Node', 'Vulnerability details',
+  'Recommendation', 'Owner', 'Status', 'Comment'];
+const FINDING_WIDTHS = [44, 26, 28, 11, 14, 24, 70, 70, 30, 13, 40];
+const EV_HIDDEN = new Set(['tainted', 'taint_origin', 'reaches_dangerous_node']);
+const isEmpty = (v) => v === null || v === undefined || v === '' || (Array.isArray(v) && !v.length)
+  || (typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length);
+const flat = (v) => (typeof v === 'boolean' ? (v ? 'yes' : 'no')
+  : Array.isArray(v) ? v.slice(0, 20).map(flat).join('; ') + (v.length > 20 ? ` (+${v.length - 20} more)` : '')
+  : v !== null && typeof v === 'object' ? Object.entries(v).filter(([, x]) => !isEmpty(x)).map(([k, x]) => `${k.replace(/_/g, ' ')} ${flat(x)}`).join(', ')
+  : pyText(v));
+/** What was found (the evidence, as text), then why it matters. */
+function detailsText(f) {
+  let ev = Object.entries(f.evidence || {}).filter(([k, v]) => !EV_HIDDEN.has(k) && !isEmpty(v))
+    .map(([k, v]) => `${k.replace(/_/g, ' ')}: ${flat(v)}`).join('\n');
+  if ([...ev].length > 3000) ev = [...ev].slice(0, 3000).join('') + '…';
+  return (ev ? `Found:\n${ev}\n\n` : '') + `Impact: ${f.impact}`;
+}
+const recommendationText = (f) => f.remediation + (f.doc_url ? `\n\nDocumentation: ${f.doc_url}` : '');
 const OVERVIEW_HEADER = ['Scope', 'Critical', 'High', 'Medium', 'Low', 'Open findings', 'Not scored'];
 const OVERVIEW_WIDTHS = [58, 11, 11, 11, 11, 15, 13];
 
@@ -376,7 +395,7 @@ function workbookSheets(result) {
   };
   const rows = (fs) => sortByR(fs, (f) => [SEV_ORDER_R.indexOf(f.severity), f.title]).map((f) => [
     f.title, f.category, f.scope_type === 'platform' ? 'platform' : f.scope_name, f.severity, f.rule_id, f.node_name || '',
-    f.owner_email || '', f.status === 'accepted' ? 'Accepted' : 'To do', '']);
+    detailsText(f), recommendationText(f), f.owner_email || '', f.status === 'accepted' ? 'Accepted' : 'To do', '']);
   const plat = live.filter((f) => f.scope_type === 'platform');
   const wfs = result.per_workflow.map((w) => [w, live.filter((f) => f.scope_type === 'workflow' && f.scope_id === w.workflow_id)]);
   const overview = [['Platform', ...counts(plat)], ...wfs.map(([w, fs]) => [w.workflow_name || '', ...counts(fs)])];
@@ -431,12 +450,15 @@ function base64(bytes) {
 
 /** The workbook of workbookSheets(), base64-encoded, for a Convert to File "toBinary" node. */
 function xlsxBase64(sheets) {
-  const cell = (v, r, c, style) => (v === '' || v === null ? '' : `<c r="${colName(c)}${r}"${style ? ' s="1"' : ''}${typeof v === 'number'
+  const isFindings = (sh) => sh.header.join('\u0000') === FINDING_HEADER.join('\u0000'); // by content: sheets may be copies
+  const cell = (v, r, c, style) => (v === '' || v === null ? '' : `<c r="${colName(c)}${r}"${style ? ` s="${style}"` : ''}${typeof v === 'number'
     ? `><v>${v}</v></c>` : ` t="inlineStr"><is><t xml:space="preserve">${xmlEsc(v)}</t></is></c>`}`); // no empty cells
   const sheetXml = (sh) => {
     const last = colName(sh.header.length - 1), n = Math.max(sh.rows.length + 1, 2);
-    const rows = [sh.header, ...sh.rows].map((r, i) => `<row r="${i + 1}">${r.map((v, c) => cell(v, i + 1, c, i === 0)).join('')}</row>`).join('');
-    const status = sh.header === FINDING_HEADER ? `<dataValidations count="1"><dataValidation type="list" allowBlank="1" sqref="H2:H${n + 200}"><formula1>"To do,In progress,Done,Accepted"</formula1></dataValidation></dataValidations>` : '';
+    // style 1: header; 2: finding rows, wrapped and top-aligned for the long texts
+    const body = isFindings(sh) ? 2 : 0, st = colName(FINDING_HEADER.indexOf('Status'));
+    const rows = [sh.header, ...sh.rows].map((r, i) => `<row r="${i + 1}">${r.map((v, c) => cell(v, i + 1, c, i === 0 ? 1 : body)).join('')}</row>`).join('');
+    const status = isFindings(sh) ? `<dataValidations count="1"><dataValidation type="list" allowBlank="1" sqref="${st}2:${st}${n + 200}"><formula1>"To do,In progress,Done,Accepted"</formula1></dataValidation></dataValidations>` : '';
     return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
       + '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
       + `<cols>${sh.widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('')}</cols>`
@@ -462,8 +484,9 @@ function xlsxBase64(sheets) {
       + '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF250F6B"/></patternFill></fill></fills>'
       + '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
       + '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
-      + '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
-      + '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment vertical="center"/></xf></cellXfs>'
+      + '<cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+      + '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment vertical="center"/></xf>'
+      + '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf></cellXfs>'
       + '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>'],
     ...sheets.map((sh, i) => [`xl/worksheets/sheet${i + 1}.xml`, sheetXml(sh)]),
   ];

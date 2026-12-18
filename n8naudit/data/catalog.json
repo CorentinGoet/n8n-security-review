@@ -32,6 +32,7 @@
     {
       "rule_id": "PLT-VER-001",
       "title": "Installed n8n version is more than 30 days old",
+      "background": "n8n ships a new release almost every week, and security fixes are delivered only in new releases, never as patches to older builds. An instance that lags behind therefore carries every flaw fixed since its build, including ones that were fixed silently without an advisory.",
       "scope": "platform",
       "category": "Version & licensing",
       "severity": "high",
@@ -59,6 +60,7 @@
     {
       "rule_id": "PLT-VER-002",
       "title": "Installed version is affected by a published security advisory",
+      "background": "n8n publishes its security advisories on GitHub (GHSA) and they are mirrored in the OSV database, each with the range of versions it affects. The review checks the installed version against these ranges: a match means a publicly documented, often exploitable flaw is present on the instance.",
       "scope": "platform",
       "category": "Version & licensing",
       "severity": "critical",
@@ -90,6 +92,7 @@
     {
       "rule_id": "PLT-VER-003",
       "title": "Enterprise licence absent, expired, or approaching expiry",
+      "background": "Several security features of n8n — single sign-on, enforced two-factor authentication, log streaming, external secrets, execution data redaction — are only available with an Enterprise licence. When the licence is missing or expires, these features stop working and the protections they provide silently disappear.",
       "scope": "platform",
       "category": "Version & licensing",
       "severity": "medium",
@@ -116,6 +119,7 @@
     {
       "rule_id": "PLT-VER-004",
       "title": "Version and security update notifications are disabled",
+      "background": "The editor shows a notification when a newer n8n version is available, and flags releases that contain security fixes (N8N_VERSION_NOTIFICATIONS_ENABLED, on by default). Turning it off removes the simplest way administrators learn that an urgent upgrade is needed.",
       "scope": "platform",
       "category": "Version & licensing",
       "severity": "low",
@@ -141,6 +145,7 @@
     {
       "rule_id": "PLT-VER-005",
       "title": "Anonymous telemetry (diagnostics) is enabled",
+      "background": "By default n8n sends anonymous usage diagnostics to n8n GmbH (N8N_DIAGNOSTICS_ENABLED). The data is designed not to include workflow content, but it does describe how the instance is used and it means outbound traffic to a third party, which many organisations' data policies do not allow without review.",
       "scope": "platform",
       "category": "Version & licensing",
       "severity": "low",
@@ -166,6 +171,7 @@
     {
       "rule_id": "PLT-NET-001",
       "title": "Public API is enabled and reachable from an untrusted network",
+      "background": "The public API (/api/v1) lets scripts read and change workflows, credentials metadata, users and executions with an API key instead of a login. Reachable from the internet, it becomes an entry point that bypasses single sign-on and two-factor authentication, so it should only be reachable from trusted networks.",
       "scope": "platform",
       "category": "Network & exposure",
       "severity": "high",
@@ -195,6 +201,7 @@
     {
       "rule_id": "PLT-NET-002",
       "title": "Public API Swagger UI is enabled",
+      "background": "When the public API is enabled, n8n also serves an interactive Swagger UI documenting every endpoint (N8N_PUBLIC_API_SWAGGERUI_DISABLED turns it off). It is convenient for developers, but it hands an attacker a ready-made map of the API surface and a console to try keys against it.",
       "scope": "platform",
       "category": "Network & exposure",
       "severity": "low",
@@ -220,6 +227,7 @@
     {
       "rule_id": "PLT-NET-003",
       "title": "Editor UI is exposed to the internet without network restriction",
+      "background": "The editor UI is where workflows are built and credentials are used; anyone who reaches it can attempt to log in. Restricting the ingress to known networks (VPN, office ranges, private endpoint) keeps password guessing and exploitation of unpatched flaws away from the internet at large.",
       "scope": "platform",
       "category": "Network & exposure",
       "severity": "medium",
@@ -245,6 +253,7 @@
     {
       "rule_id": "PLT-NET-004",
       "title": "Instance is served over plaintext HTTP",
+      "background": "n8n can serve its interface over plain HTTP (N8N_PROTOCOL) and Azure Container Apps can accept insecure connections (allowInsecure). Without TLS, logins, session cookies, webhook payloads and API keys travel in clear text and can be read or altered by anyone on the network path.",
       "scope": "platform",
       "category": "Network & exposure",
       "severity": "high",
@@ -273,6 +282,7 @@
     {
       "rule_id": "PLT-NET-005",
       "title": "Secure cookie flag is disabled",
+      "background": "After login, n8n keeps the session in a cookie. With N8N_SECURE_COOKIE enabled (the default) the browser only sends it over HTTPS; disabled, a single plaintext request — a redirect, a mistyped URL — is enough to leak a valid session to the network.",
       "scope": "platform",
       "category": "Network & exposure",
       "severity": "high",
@@ -300,6 +310,7 @@
     {
       "rule_id": "PLT-NET-006",
       "title": "Session cookie SameSite policy is weakened",
+      "background": "The SameSite attribute of the session cookie (N8N_SAMESITE_COOKIE, 'lax' by default) controls whether browsers attach it to requests coming from other sites. Set to 'none', any web page a logged-in user visits can send authenticated requests to n8n, which opens the door to cross-site request forgery.",
       "scope": "platform",
       "category": "Network & exposure",
       "severity": "medium",
@@ -326,6 +337,7 @@
     {
       "rule_id": "PLT-NET-007",
       "title": "Metrics endpoint is enabled without access restriction",
+      "background": "With N8N_METRICS enabled, n8n exposes Prometheus metrics on /metrics without any authentication. The output reveals the version, the workflows and nodes in use and activity levels, which helps an attacker plan; it should only be reachable by the monitoring system.",
       "scope": "platform",
       "category": "Network & exposure",
       "severity": "medium",
@@ -354,6 +366,7 @@
     {
       "rule_id": "PLT-NET-008",
       "title": "Reverse proxy hop count is not configured correctly",
+      "background": "Behind a reverse proxy or load balancer, n8n reads the client's address from the X-Forwarded-For header, trusting as many proxies as N8N_PROXY_HOPS says. A wrong value makes n8n log the proxy's address, or lets a client forge its own address, which defeats rate limiting on login and spoils audit trails.",
       "scope": "platform",
       "category": "Network & exposure",
       "severity": "medium",
@@ -380,6 +393,7 @@
     {
       "rule_id": "PLT-NET-009",
       "title": "Tunnel mode is enabled",
+      "background": "Tunnel mode (n8n start --tunnel) publishes a local instance on the internet through n8n's tunnel service, so that external services can reach its webhooks during development. On a server it creates an unmanaged public entry point that bypasses the firewall, ingress and network restrictions in place.",
       "scope": "platform",
       "category": "Network & exposure",
       "severity": "critical",
@@ -406,6 +420,7 @@
     {
       "rule_id": "PLT-NET-010",
       "title": "SSRF protection is not enabled",
+      "background": "Nodes such as HTTP Request can call any address the server can reach, including internal services and the cloud metadata endpoint that hands out managed-identity tokens. n8n's SSRF protection blocks requests to private, loopback and link-local ranges, so that a workflow — or an attacker controlling a URL — cannot pivot into the internal network.",
       "scope": "platform",
       "category": "Network & exposure",
       "severity": "high",
@@ -434,6 +449,7 @@
     {
       "rule_id": "PLT-NET-011",
       "title": "Authentication is skipped on the OAuth callback endpoint",
+      "background": "When connecting a credential with OAuth, the provider redirects the browser back to an n8n callback endpoint, which normally requires a logged-in session. N8N_SKIP_AUTH_ON_OAUTH_CALLBACK removes that requirement, letting anyone who can craft the callback complete or hijack an OAuth flow.",
       "scope": "platform",
       "category": "Network & exposure",
       "severity": "high",
@@ -460,6 +476,7 @@
     {
       "rule_id": "PLT-NET-012",
       "title": "Maximum payload size is set well above the default",
+      "background": "N8N_PAYLOAD_SIZE_MAX caps the size of the requests n8n accepts (16 MiB by default), including on public webhooks. A much higher limit lets anyone able to call a webhook push very large payloads that exhaust memory and disk, taking the instance down for everyone.",
       "scope": "platform",
       "category": "Network & exposure",
       "severity": "low",
@@ -489,6 +506,7 @@
     {
       "rule_id": "PLT-DB-001",
       "title": "SQLite is used as the production database",
+      "background": "n8n stores workflows, encrypted credentials and execution history in a database, SQLite by default (DB_TYPE). SQLite is a single file inside the container: it cannot be shared with workers in queue mode, is easily lost or copied with the container's storage, and offers no access control, backup or encryption of its own.",
       "scope": "platform",
       "category": "Database & execution data",
       "severity": "medium",
@@ -514,6 +532,7 @@
     {
       "rule_id": "PLT-DB-002",
       "title": "Database connection does not use TLS",
+      "background": "The PostgreSQL connection carries every workflow, every execution with its data and the encrypted credentials. Without TLS (DB_POSTGRESDB_SSL_ENABLED), all of it crosses the network in clear text and can be read or modified between n8n and the database.",
       "scope": "platform",
       "category": "Database & execution data",
       "severity": "high",
@@ -543,6 +562,7 @@
     {
       "rule_id": "PLT-DB-003",
       "title": "Database TLS certificate validation is disabled",
+      "background": "TLS only protects the database connection if n8n checks the server's certificate. DB_POSTGRESDB_SSL_REJECT_UNAUTHORIZED set to false accepts any certificate, so an attacker in the network path can impersonate the database and read or alter everything n8n stores.",
       "scope": "platform",
       "category": "Database & execution data",
       "severity": "high",
@@ -569,6 +589,7 @@
     {
       "rule_id": "PLT-DB-004",
       "title": "Execution data pruning is disabled",
+      "background": "Every workflow run can store its full input and output data in the database. Pruning (EXECUTIONS_DATA_PRUNE, on by default) deletes old executions; without it, personal data, tokens and business data accumulate indefinitely, widening what a database leak would expose.",
       "scope": "platform",
       "category": "Database & execution data",
       "severity": "medium",
@@ -594,6 +615,7 @@
     {
       "rule_id": "PLT-DB-005",
       "title": "Execution data retention window is excessive",
+      "background": "EXECUTIONS_DATA_MAX_AGE sets how long executions are kept before pruning (336 hours, or 14 days, by default). Execution data often contains personal data and secrets returned by APIs; keeping it longer than needed increases exposure and conflicts with data-minimisation obligations.",
       "scope": "platform",
       "category": "Database & execution data",
       "severity": "low",
@@ -624,6 +646,7 @@
     {
       "rule_id": "PLT-DB-006",
       "title": "Successful execution data is saved in full",
+      "background": "n8n can save the data of successful runs in full (EXECUTIONS_DATA_SAVE_ON_SUCCESS) or only of failed ones. Saving every successful run copies all the data flowing through workflows into the database, where any user able to view executions — and anyone who obtains the database — can read it.",
       "scope": "platform",
       "category": "Database & execution data",
       "severity": "low",
@@ -653,6 +676,7 @@
     {
       "rule_id": "PLT-DB-007",
       "title": "Execution data redaction is not configured",
+      "background": "Recent n8n Enterprise versions can redact execution data, so that sensitive values passing through a workflow are not stored in readable form in the execution history. Without redaction, anyone allowed to open past executions sees the data in clear.",
       "scope": "platform",
       "category": "Database & execution data",
       "severity": "medium",
@@ -675,6 +699,7 @@
     {
       "rule_id": "PLT-DB-008",
       "title": "Redis queue connection has no password",
+      "background": "In queue mode, the main instance hands executions to workers through Redis, and the job messages include workflow data. A Redis instance without a password lets anyone who reaches it read that data, or inject jobs that the workers will execute.",
       "scope": "platform",
       "category": "Database & execution data",
       "severity": "high",
@@ -706,6 +731,7 @@
     {
       "rule_id": "PLT-DB-009",
       "title": "Redis queue connection does not use TLS",
+      "background": "In queue mode, the traffic between n8n and Redis carries execution jobs and their data. Without TLS (QUEUE_BULL_REDIS_TLS), it can be read or tampered with on the network between the containers and the Redis service.",
       "scope": "platform",
       "category": "Database & execution data",
       "severity": "medium",
@@ -737,6 +763,7 @@
     {
       "rule_id": "PLT-IAM-001",
       "title": "Single sign-on is not configured",
+      "background": "n8n can delegate login to the corporate identity provider through SAML or OIDC (Enterprise). Without single sign-on, accounts are managed locally: leavers keep access until someone removes them, and the company's password, MFA and conditional-access policies do not apply.",
       "scope": "platform",
       "category": "Authentication & access control",
       "severity": "medium",
@@ -767,6 +794,7 @@
     {
       "rule_id": "PLT-IAM-002",
       "title": "Local login remains available alongside SSO",
+      "background": "When single sign-on is enabled, users can still hold a local n8n password unless it is removed. Those local passwords bypass the identity provider entirely — and with it MFA, conditional access and account deactivation — so only the owner's break-glass account should keep one.",
       "scope": "platform",
       "category": "Authentication & access control",
       "severity": "medium",
@@ -790,6 +818,7 @@
     {
       "rule_id": "PLT-IAM-003",
       "title": "Two-factor authentication is not enforced instance-wide",
+      "background": "Users can enrol an authenticator app for two-factor authentication, and recent Enterprise versions can make it mandatory for everyone. Without enforcement, MFA is left to each user's goodwill, and a single phished password is enough to open an account that can read secrets and run code.",
       "scope": "platform",
       "category": "Authentication & access control",
       "severity": "high",
@@ -819,6 +848,7 @@
     {
       "rule_id": "PLT-IAM-004",
       "title": "Accounts without MFA enrolled",
+      "background": "Each n8n account either has a second factor enrolled or relies on a password alone. In n8n, any user who can edit a workflow can use the credentials it has access to and run code on the server, so every account without MFA is a credible way into the instance.",
       "scope": "platform",
       "category": "Authentication & access control",
       "severity": "medium",
@@ -844,6 +874,7 @@
     {
       "rule_id": "PLT-IAM-005",
       "title": "High privileges held by a non-dedicated administration account",
+      "background": "Owner and admin roles control users, settings, every credential and every workflow on the instance. Holding them on a separate administration account (by convention one containing 'ADM') keeps those privileges off the everyday account used for email and browsing, which is far more exposed to phishing and session theft.",
       "scope": "platform",
       "category": "Authentication & access control",
       "severity": "high",
@@ -873,6 +904,7 @@
     {
       "rule_id": "PLT-IAM-006",
       "title": "More than one account holds the instance owner role",
+      "background": "The instance owner (global:owner) has unrestricted control, including over other administrators. n8n is designed around a single owner; several owner accounts multiply the number of accounts whose compromise means full control of the instance and blur accountability.",
       "scope": "platform",
       "category": "Authentication & access control",
       "severity": "high",
@@ -899,6 +931,7 @@
     {
       "rule_id": "PLT-IAM-007",
       "title": "Dormant user accounts remain active",
+      "background": "Accounts stay active in n8n until someone deactivates them, even when they are no longer used. Dormant accounts are rarely watched, keep their access to credentials and workflows, and are a favoured target because their takeover goes unnoticed.",
       "scope": "platform",
       "category": "Authentication & access control",
       "severity": "medium",
@@ -929,6 +962,7 @@
     {
       "rule_id": "PLT-IAM-008",
       "title": "Stale pending invitations",
+      "background": "Inviting a user creates a pending account that is completed through a link sent by email. Invitations left open for weeks can be accepted by whoever obtains the link — a forwarded email, a compromised mailbox — long after the need has gone.",
       "scope": "platform",
       "category": "Authentication & access control",
       "severity": "low",
@@ -959,6 +993,7 @@
     {
       "rule_id": "PLT-IAM-009",
       "title": "Public API keys without expiry or with excessive scope",
+      "background": "API keys give scripts the rights of the user who created them, without MFA, and recent versions let them carry scopes and an expiry date. A key with no expiry, or created by the owner, is a permanent full-access credential that is easily left in scripts, CI variables or logs.",
       "scope": "platform",
       "category": "Authentication & access control",
       "severity": "medium",
@@ -988,6 +1023,7 @@
     {
       "rule_id": "PLT-IAM-011",
       "title": "User management is disabled",
+      "background": "Older n8n versions could run without user management (N8N_USER_MANAGEMENT_DISABLED), leaving the editor open with no login at all. If this setting is active, anyone who reaches the interface has full control over workflows and credentials.",
       "scope": "platform",
       "category": "Authentication & access control",
       "severity": "critical",
@@ -1014,6 +1050,7 @@
     {
       "rule_id": "PLT-IAM-012",
       "title": "Workflow or credential shared beyond the owning project",
+      "background": "Workflows and credentials belong to a project and can be shared with other projects and users. Every share extends who can run the workflow or use the credential; broad sharing turns a credential meant for one team into one any of those users can reuse in their own workflows.",
       "scope": "platform",
       "category": "Authentication & access control",
       "severity": "medium",
@@ -1046,6 +1083,7 @@
     {
       "rule_id": "PLT-IAM-013",
       "title": "Email verification is not required for account registration",
+      "background": "When accounts can be created or completed by email, n8n can require the address to be verified first. Without verification, an account can be tied to an address its holder does not control, which breaks password resets, notifications and the link between accounts and people.",
       "scope": "platform",
       "category": "Authentication & access control",
       "severity": "low",
@@ -1068,6 +1106,7 @@
     {
       "rule_id": "PLT-CRED-001",
       "title": "Encryption key is not explicitly configured",
+      "background": "n8n encrypts every stored credential with a single key (N8N_ENCRYPTION_KEY). When it is not set, n8n generates one in its data folder: it is lost with the container's storage — making every credential unreadable — and it differs from one container to the next, so workers cannot decrypt credentials.",
       "scope": "platform",
       "category": "Credentials & secrets",
       "severity": "critical",
@@ -1096,6 +1135,7 @@
     {
       "rule_id": "PLT-CRED-002",
       "title": "Secrets are supplied as plaintext environment values rather than secret references",
+      "background": "Azure Container Apps can hold sensitive settings as secrets (secretRef, or Key Vault references) rather than plain environment values. Plain values are shown in the portal, in deployment templates and in the outputs of the Azure CLI, so anyone with read access to the resource can see the encryption key or database password.",
       "scope": "platform",
       "category": "Credentials & secrets",
       "severity": "high",
@@ -1124,6 +1164,7 @@
     {
       "rule_id": "PLT-CRED-003",
       "title": "Encryption key rotation is not enabled",
+      "background": "Rotating the encryption key re-encrypts the stored credentials under a new key, so that an old copy of the key or of the database is no longer enough to decrypt them. Without rotation, a key leaked once — in a backup, a template or a former administrator's notes — remains valid forever.",
       "scope": "platform",
       "category": "Credentials & secrets",
       "severity": "medium",
@@ -1150,6 +1191,7 @@
     {
       "rule_id": "PLT-CRED-004",
       "title": "Credentials not referenced by any workflow",
+      "background": "Credentials stay in n8n until someone deletes them, even when no workflow uses them any more. Each one is still a valid secret for an external system that any user with access can use, so unused credentials add risk without adding any value.",
       "scope": "platform",
       "category": "Credentials & secrets",
       "severity": "low",
@@ -1176,6 +1218,7 @@
     {
       "rule_id": "PLT-CRED-005",
       "title": "Credentials used only by inactive workflows",
+      "background": "A credential used only by inactive workflows serves no running process but remains usable by anyone it is shared with. Such credentials are usually forgotten, are not rotated and should be removed or revoked at the source.",
       "scope": "platform",
       "category": "Credentials & secrets",
       "severity": "low",
@@ -1203,6 +1246,7 @@
     {
       "rule_id": "PLT-CRED-006",
       "title": "Credentials used only by workflows with no recent executions",
+      "background": "A credential whose workflows have not run for months is very likely abandoned. It remains a valid secret on the target system and is usually outside any rotation or review, which makes it a good candidate for removal.",
       "scope": "platform",
       "category": "Credentials & secrets",
       "severity": "low",
@@ -1233,6 +1277,7 @@
     {
       "rule_id": "PLT-CRED-007",
       "title": "Credential shared across an excessive number of workflows or projects",
+      "background": "The same credential can be reused by many workflows and shared across projects. The wider it is used, the more people and workflows can act with its rights, the harder it is to rotate, and the larger the impact if it leaks.",
       "scope": "platform",
       "category": "Credentials & secrets",
       "severity": "medium",
@@ -1265,6 +1310,7 @@
     {
       "rule_id": "PLT-CRED-008",
       "title": "External secrets provider is not configured",
+      "background": "With an external secrets provider (HashiCorp Vault, Azure Key Vault, AWS Secrets Manager, Infisical — Enterprise), credentials read secrets at run time instead of storing them in n8n's database. Secrets then stay in the vault, where they are audited, rotated and revoked in one place.",
       "scope": "platform",
       "category": "Credentials & secrets",
       "severity": "low",
@@ -1287,6 +1333,7 @@
     {
       "rule_id": "PLT-CRED-009",
       "title": "n8n variables contain secret-like values",
+      "background": "n8n variables ($vars) are values shared across all workflows of the instance. They are stored in clear text and readable by every user and every workflow, so a secret placed in a variable is effectively disclosed to everyone on the instance.",
       "scope": "platform",
       "category": "Credentials & secrets",
       "severity": "high",
@@ -1315,6 +1362,7 @@
     {
       "rule_id": "PLT-ISO-001",
       "title": "Task runners are disabled",
+      "background": "Task runners execute the code of Code nodes in a separate process instead of inside the n8n server (N8N_RUNNERS_ENABLED). Without them, user code runs with the full privileges of n8n, next to the encryption key, the database connection and every decrypted credential.",
       "scope": "platform",
       "category": "Code & node isolation",
       "severity": "high",
@@ -1341,6 +1389,7 @@
     {
       "rule_id": "PLT-ISO-002",
       "title": "Task runners operate in internal mode",
+      "background": "Task runners can run in internal mode, as a child process inside the n8n container, or in external mode, in a separate sidecar container. Only external mode puts a container boundary between user code and n8n's memory, files and environment variables.",
       "scope": "platform",
       "category": "Code & node isolation",
       "severity": "medium",
@@ -1366,6 +1415,7 @@
     {
       "rule_id": "PLT-ISO-003",
       "title": "Environment variable access from nodes is not blocked",
+      "background": "N8N_BLOCK_ENV_ACCESS_IN_NODE stops expressions ($env) and Code nodes (process.env) from reading the server's environment variables. Those variables hold the encryption key, the database password and other secrets, so any user able to edit a workflow could otherwise read them.",
       "scope": "platform",
       "category": "Code & node isolation",
       "severity": "critical",
@@ -1393,6 +1443,7 @@
     {
       "rule_id": "PLT-ISO-004",
       "title": "External npm modules are permitted in the Code node",
+      "background": "The Code node can load Node.js built-in modules and npm packages listed in NODE_FUNCTION_ALLOW_BUILTIN and NODE_FUNCTION_ALLOW_EXTERNAL. Allowing everything, or modules such as child_process or fs, turns every Code node into a way to run system commands or read the server's files.",
       "scope": "platform",
       "category": "Code & node isolation",
       "severity": "high",
@@ -1425,6 +1476,7 @@
     {
       "rule_id": "PLT-ISO-005",
       "title": "Filesystem access from nodes is not restricted",
+      "background": "N8N_RESTRICT_FILE_ACCESS_TO limits the folders that file nodes (Read/Write Files from Disk) can use. Without it, a workflow can read or write any file the n8n process can reach, including system files and the n8n configuration.",
       "scope": "platform",
       "category": "Code & node isolation",
       "severity": "high",
@@ -1451,6 +1503,7 @@
     {
       "rule_id": "PLT-ISO-006",
       "title": "Access to n8n's own files is not blocked",
+      "background": "N8N_BLOCK_FILE_ACCESS_TO_N8N_FILES prevents nodes from reading n8n's own folder (.n8n), which holds the configuration, the generated encryption key and, with SQLite, the whole database. Disabling it lets any workflow read the key needed to decrypt every credential.",
       "scope": "platform",
       "category": "Code & node isolation",
       "severity": "critical",
@@ -1477,6 +1530,7 @@
     {
       "rule_id": "PLT-ISO-007",
       "title": "High-risk nodes are not blocked at instance level",
+      "background": "NODES_EXCLUDE lists node types that n8n does not load at all. Excluding Execute Command (and similar nodes) removes the ability to run system commands from workflows for every user, instead of relying on each workflow author not to use them.",
       "scope": "platform",
       "category": "Code & node isolation",
       "severity": "medium",
@@ -1503,6 +1557,7 @@
     {
       "rule_id": "PLT-ISO-008",
       "title": "Community packages are enabled",
+      "background": "Community packages are third-party npm packages that add nodes to n8n (N8N_COMMUNITY_PACKAGES_ENABLED). They run with the same privileges as n8n itself and are not reviewed by n8n, so installing one means trusting its author and every dependency with the whole instance.",
       "scope": "platform",
       "category": "Code & node isolation",
       "severity": "medium",
@@ -1536,6 +1591,7 @@
     {
       "rule_id": "PLT-ISO-009",
       "title": "Community packages are permitted as AI agent tools",
+      "background": "N8N_COMMUNITY_PACKAGES_ALLOW_TOOL_USAGE lets community nodes be attached to AI agents as tools. The model then decides when and with what parameters to call unreviewed third-party code, which an attacker can steer through prompt injection.",
       "scope": "platform",
       "category": "Code & node isolation",
       "severity": "high",
@@ -1562,6 +1618,7 @@
     {
       "rule_id": "PLT-ISO-010",
       "title": "Python execution is enabled in the Code node",
+      "background": "The Code node can run Python as well as JavaScript. Every enabled language widens the surface for running arbitrary code on the server; when no workflow uses Python, keeping it enabled adds risk for no benefit.",
       "scope": "platform",
       "category": "Code & node isolation",
       "severity": "low",
@@ -1588,6 +1645,7 @@
     {
       "rule_id": "PLT-ISO-011",
       "title": "Workflow templates from the public library are enabled",
+      "background": "The editor can browse and import workflows from n8n's public template library (N8N_TEMPLATES_ENABLED). Templates are written by third parties and can contain code, commands or calls to external services; on a production instance they should come through a reviewed process, not a one-click import.",
       "scope": "platform",
       "category": "Code & node isolation",
       "severity": "low",
@@ -1614,6 +1672,7 @@
     {
       "rule_id": "PLT-ISO-012",
       "title": "Isolation-sensitive configuration differs between the main and worker container apps",
+      "background": "In queue mode, the main instance and the workers are separate containers, each with its own environment variables. Isolation settings — encryption key, environment access blocking, runner mode, file restrictions — must be identical on both, otherwise the protection holds in the editor but not where workflows actually run.",
       "scope": "platform",
       "category": "Code & node isolation",
       "severity": "high",
@@ -1644,6 +1703,7 @@
     {
       "rule_id": "PLT-LOG-001",
       "title": "Log level is set too low to support investigation",
+      "background": "N8N_LOG_LEVEL controls how much n8n writes to its logs (info by default). At 'error' or 'silent', logins, configuration changes and workflow activity leave no trace, so an incident can neither be detected nor investigated.",
       "scope": "platform",
       "category": "Logging & monitoring",
       "severity": "low",
@@ -1669,6 +1729,7 @@
     {
       "rule_id": "PLT-LOG-002",
       "title": "Logs are not persisted outside the container",
+      "background": "By default n8n writes its logs to the container's console, which is lost when the container restarts or scales unless the platform forwards it. Logs must reach a durable destination such as Log Analytics to be available after the fact.",
       "scope": "platform",
       "category": "Logging & monitoring",
       "severity": "medium",
@@ -1698,6 +1759,7 @@
     {
       "rule_id": "PLT-LOG-003",
       "title": "Log streaming is not configured",
+      "background": "Log streaming (Enterprise) sends n8n's audit events — logins, user and credential changes, workflow activations and runs — to a SIEM, a syslog server or a webhook. Without it, those events stay inside n8n, where nobody monitors them and an attacker with admin rights can act unseen.",
       "scope": "platform",
       "category": "Logging & monitoring",
       "severity": "medium",
@@ -1721,6 +1783,7 @@
     {
       "rule_id": "PLT-LOG-004",
       "title": "Security-relevant event types are not included in log streaming",
+      "background": "Each log streaming destination subscribes to event categories. Without the authentication, user and credential events, the security team does not see failed logins, new administrators or credentials being created or used.",
       "scope": "platform",
       "category": "Logging & monitoring",
       "severity": "medium",
@@ -1744,6 +1807,7 @@
     {
       "rule_id": "PLT-LOG-005",
       "title": "Workflow history is disabled or retained too briefly",
+      "background": "Workflow history keeps the previous versions of each workflow and who saved them, for a configurable period. It shows when a workflow was changed to leak data or run code, and makes it possible to restore the previous version.",
       "scope": "platform",
       "category": "Logging & monitoring",
       "severity": "low",
@@ -1775,6 +1839,7 @@
     {
       "rule_id": "WF-EXP-001",
       "title": "Webhook exposed without authentication",
+      "background": "A Webhook node publishes a URL that starts the workflow when called, with authentication set to none, basic auth, a header or a JWT. With none, anyone who finds or guesses the URL can trigger the workflow and feed it arbitrary data.",
       "scope": "workflow",
       "category": "Exposure & authentication",
       "severity": "high",
@@ -1806,6 +1871,7 @@
     {
       "rule_id": "WF-EXP-002",
       "title": "Webhook authenticates over an unencrypted channel",
+      "background": "Basic and header authentication on a webhook send the secret with every request. Over plain HTTP, that secret travels in clear and can be captured by anyone on the network path, then replayed to call the webhook at will.",
       "scope": "workflow",
       "category": "Exposure & authentication",
       "severity": "medium",
@@ -1834,6 +1900,7 @@
     {
       "rule_id": "WF-EXP-003",
       "title": "Webhook accepts requests from any origin",
+      "background": "The webhook's Allowed Origins option controls which websites may call it from a browser (CORS). A wildcard lets any web page make its visitors' browsers call the webhook and read the response, which matters when the response contains data.",
       "scope": "workflow",
       "category": "Exposure & authentication",
       "severity": "medium",
@@ -1860,6 +1927,7 @@
     {
       "rule_id": "WF-EXP-004",
       "title": "Public form trigger without access restriction",
+      "background": "A Form Trigger publishes a web form whose submissions start the workflow, and it can require basic authentication. Without it, anyone with the link can submit data — spam, malicious input or very large volumes — straight into the workflow.",
       "scope": "workflow",
       "category": "Exposure & authentication",
       "severity": "medium",
@@ -1886,6 +1954,7 @@
     {
       "rule_id": "WF-EXP-005",
       "title": "Chat trigger publicly accessible",
+      "background": "A Chat Trigger can be published as a public chat page or widget, optionally behind basic auth or an n8n login. A public chat without authentication lets anyone talk to the workflow, usually an AI agent with tools, and try to make it misuse those tools.",
       "scope": "workflow",
       "category": "Exposure & authentication",
       "severity": "medium",
@@ -1916,6 +1985,7 @@
     {
       "rule_id": "WF-EXP-006",
       "title": "MCP server trigger exposed without authentication",
+      "background": "An MCP Server Trigger exposes the workflow's tools to AI assistants through the Model Context Protocol, protected by a bearer token or header. Without authentication, any MCP client that reaches the URL can call those tools with the workflow's credentials.",
       "scope": "workflow",
       "category": "Exposure & authentication",
       "severity": "high",
@@ -1946,6 +2016,7 @@
     {
       "rule_id": "WF-EXP-007",
       "title": "Workflow callable by any other workflow on the instance",
+      "background": "A workflow that starts with an Execute Workflow Trigger can be called by other workflows; its settings say which ones — none, the same owner's, a list, or any. 'Any workflow' lets every user of the instance invoke it, and with it the credentials and actions it holds.",
       "scope": "workflow",
       "category": "Exposure & authentication",
       "severity": "low",
@@ -1973,6 +2044,7 @@
     {
       "rule_id": "WF-HEALTH-001",
       "title": "Elevated workflow error rate over the last 7 days",
+      "background": "Every run is recorded with its status. A high failure rate often signals an expired credential, a changed API or a broken input, and failing workflows may stop performing security-relevant tasks or leak data through their error paths.",
       "scope": "workflow",
       "category": "Workflow health",
       "severity": "low",
@@ -2007,6 +2079,7 @@
     {
       "rule_id": "WF-HEALTH-002",
       "title": "Active workflow with no recent executions",
+      "background": "An active workflow keeps its triggers live — webhooks answer, schedules fire — even when nobody uses it any more. An abandoned active workflow is an exposed, unmaintained entry point that should be deactivated or removed.",
       "scope": "workflow",
       "category": "Workflow health",
       "severity": "low",
@@ -2038,6 +2111,7 @@
     {
       "rule_id": "WF-NODE-001",
       "title": "Workflow contains a code execution node",
+      "background": "The Code node runs JavaScript or Python written by the workflow author. It is not a flaw in itself, but it is where most injection and data-leak issues come from, so the review inventories every workflow that contains one.",
       "scope": "workflow",
       "category": "Dangerous node inventory",
       "severity": "low",
@@ -2069,6 +2143,7 @@
     {
       "rule_id": "WF-NODE-002",
       "title": "Workflow contains a system command node",
+      "background": "The Execute Command node runs shell commands on the n8n server, and the SSH node runs them on remote hosts. They give workflows direct control over machines, so every use is inventoried for review.",
       "scope": "workflow",
       "category": "Dangerous node inventory",
       "severity": "medium",
@@ -2099,6 +2174,7 @@
     {
       "rule_id": "WF-NODE-003",
       "title": "Workflow contains a filesystem node",
+      "background": "File nodes read and write files on the n8n server's disk. Used carelessly they can expose configuration files or let a workflow plant files, so every workflow that uses them is listed.",
       "scope": "workflow",
       "category": "Dangerous node inventory",
       "severity": "low",
@@ -2130,6 +2206,7 @@
     {
       "rule_id": "WF-NODE-004",
       "title": "Workflow uses a community node",
+      "background": "A community node is third-party code installed on the instance and run with n8n's privileges. Every workflow that depends on one inherits the trust placed in its author and dependencies, so their use is inventoried.",
       "scope": "workflow",
       "category": "Dangerous node inventory",
       "severity": "medium",
@@ -2158,6 +2235,7 @@
     {
       "rule_id": "WF-NODE-005",
       "title": "Workflow node is disabled but retained",
+      "background": "A disabled node is skipped at run time but keeps its parameters and credential references in the workflow. A dangerous node left disabled can be re-enabled in one click and still exposes whatever it contains to anyone who can view the workflow.",
       "scope": "workflow",
       "category": "Dangerous node inventory",
       "severity": "low",
@@ -2182,6 +2260,7 @@
     {
       "rule_id": "WF-CODE-001",
       "title": "Dynamic code evaluation on workflow input",
+      "background": "eval, new Function and the vm module run a string as code. When that string contains data from the workflow's input, whoever controls the input — a webhook caller, a form user, an email sender — can run any code on the server.",
       "scope": "workflow",
       "category": "Code review",
       "severity": "critical",
@@ -2214,6 +2293,7 @@
     {
       "rule_id": "WF-CODE-002",
       "title": "Shell command constructed from workflow input inside a code node",
+      "background": "Code nodes can run system commands through child_process or its equivalents. Building the command line from workflow input lets the sender of that input add their own commands, which run on the server with n8n's rights.",
       "scope": "workflow",
       "category": "Code review",
       "severity": "critical",
@@ -2242,6 +2322,7 @@
     {
       "rule_id": "WF-CODE-003",
       "title": "Filesystem path constructed from workflow input inside a code node",
+      "background": "Code nodes can read and write files when the fs module is allowed. A path built from workflow input without checks lets the sender use '../' or absolute paths to read or overwrite files outside the intended folder.",
       "scope": "workflow",
       "category": "Code review",
       "severity": "high",
@@ -2270,6 +2351,7 @@
     {
       "rule_id": "WF-CODE-004",
       "title": "Hardcoded secret in code node",
+      "background": "A secret written in clear in a Code node is stored in the workflow, copied into its history and exports, and visible to everyone who can open it. n8n credentials exist to keep secrets encrypted and out of the workflow content.",
       "scope": "workflow",
       "category": "Code review",
       "severity": "high",
@@ -2302,6 +2384,7 @@
     {
       "rule_id": "WF-CODE-005",
       "title": "Code node attempts to read process environment variables",
+      "background": "process.env (or os.environ in Python) exposes the server's environment variables, which hold the encryption key and database password. Code that reads them either needs a secret that should come from a credential, or is trying to extract them.",
       "scope": "workflow",
       "category": "Code review",
       "severity": "high",
@@ -2330,6 +2413,7 @@
     {
       "rule_id": "WF-CODE-006",
       "title": "TLS certificate validation disabled in code",
+      "background": "Setting rejectUnauthorized to false or NODE_TLS_REJECT_UNAUTHORIZED to 0 turns off certificate checking for HTTPS calls made from code, and the latter does so for the whole process. The connection is then encrypted but unauthenticated, so anyone in the network path can impersonate the server and read or change the data.",
       "scope": "workflow",
       "category": "Code review",
       "severity": "high",
@@ -2357,6 +2441,7 @@
     {
       "rule_id": "WF-CODE-007",
       "title": "Unsanitised construction of markup or templates from workflow input",
+      "background": "Code that builds HTML, emails or templates by concatenating workflow input lets that input carry markup or script. Whoever later views the output — in a browser, a mail client or a chat — can be attacked through it (cross-site scripting, phishing content).",
       "scope": "workflow",
       "category": "Code review",
       "severity": "medium",
@@ -2385,6 +2470,7 @@
     {
       "rule_id": "WF-CODE-008",
       "title": "Prototype pollution risk from untrusted object merge",
+      "background": "In JavaScript, merging untrusted objects or using untrusted keys can write to __proto__ or constructor and change the behaviour of every object in the process. Through it, workflow input can alter how later code runs, sometimes up to code execution.",
       "scope": "workflow",
       "category": "Code review",
       "severity": "medium",
@@ -2413,6 +2499,7 @@
     {
       "rule_id": "WF-CODE-009",
       "title": "Regular expression vulnerable to catastrophic backtracking",
+      "background": "Some regular expressions take exponential time on crafted input (catastrophic backtracking). Applied to workflow input, a short string can block the n8n process or task runner for minutes, stopping other workflows.",
       "scope": "workflow",
       "category": "Code review",
       "severity": "low",
@@ -2440,6 +2527,7 @@
     {
       "rule_id": "WF-CODE-010",
       "title": "Sensitive data written to logs or workflow static data",
+      "background": "console.log output ends up in the server and runner logs, and workflow static data is stored with the workflow in the database. Credentials, tokens or personal data written there are kept, copied and readable well beyond the execution that produced them.",
       "scope": "workflow",
       "category": "Code review",
       "severity": "medium",
@@ -2467,6 +2555,7 @@
     {
       "rule_id": "WF-SQL-001",
       "title": "SQL statement built by interpolating workflow input",
+      "background": "Database nodes can run a query written by the author, with values inserted either as query parameters or directly into the text through expressions. Inserted directly, a value from workflow input can change the query itself — SQL injection — and read or modify any data the credential allows.",
       "scope": "workflow",
       "category": "Database nodes",
       "severity": "critical",
@@ -2505,6 +2594,7 @@
     {
       "rule_id": "WF-SQL-002",
       "title": "Table or column name derived from workflow input",
+      "background": "Table and column names cannot be passed as query parameters, so taking them from workflow input means inserting raw text into the query. The sender can then point the query at any table, or inject SQL, within the rights of the credential.",
       "scope": "workflow",
       "category": "Database nodes",
       "severity": "high",
@@ -2536,6 +2626,7 @@
     {
       "rule_id": "WF-SQL-003",
       "title": "Execute Query used where a constrained operation would suffice",
+      "background": "Database nodes offer constrained operations (insert, update, delete, select on one table) where n8n builds a safe query, and Execute Query, which runs free SQL. Using free SQL for a simple operation adds injection risk and makes the intent harder to review.",
       "scope": "workflow",
       "category": "Database nodes",
       "severity": "low",
@@ -2566,6 +2657,7 @@
     {
       "rule_id": "WF-CMD-001",
       "title": "System command built from workflow input",
+      "background": "The Execute Command node runs its command through the server's shell. An expression from workflow input in that command lets the sender append their own commands, which run on the server with n8n's rights.",
       "scope": "workflow",
       "category": "System command nodes",
       "severity": "critical",
@@ -2598,6 +2690,7 @@
     {
       "rule_id": "WF-CMD-002",
       "title": "Command invokes a shell with unvalidated arguments",
+      "background": "Pipes, redirections and command substitution are interpreted by the shell. Combined with any value that is not a fixed literal, they let a crafted value change what is executed, even when it seems to be just an argument.",
       "scope": "workflow",
       "category": "System command nodes",
       "severity": "high",
@@ -2626,6 +2719,7 @@
     {
       "rule_id": "WF-FS-001",
       "title": "Filesystem node operates on a system or n8n-internal path",
+      "background": "File nodes can read and write anywhere the n8n process has access. Targeting system folders (/etc, /proc, /root) or n8n's own folder exposes secrets such as the encryption key, or lets a workflow change the system's or n8n's configuration.",
       "scope": "workflow",
       "category": "Filesystem nodes",
       "severity": "high",
@@ -2656,6 +2750,7 @@
     {
       "rule_id": "WF-FS-002",
       "title": "Filesystem path derived from workflow input",
+      "background": "When a file node's path comes from workflow input, the sender chooses which file is read or written. Without a check that the path stays in the intended folder, '../' sequences or absolute paths reach any file the process can access.",
       "scope": "workflow",
       "category": "Filesystem nodes",
       "severity": "high",
@@ -2687,6 +2782,7 @@
     {
       "rule_id": "WF-FS-003",
       "title": "Workflow writes executable or configuration file types",
+      "background": "Writing scripts, executables or service configuration files (.sh, .js, .service, crontabs…) from a workflow can plant code that the system or n8n will later run. Workflows normally have no reason to write these file types.",
       "scope": "workflow",
       "category": "Filesystem nodes",
       "severity": "medium",
@@ -2715,6 +2811,7 @@
     {
       "rule_id": "WF-HTTP-001",
       "title": "TLS certificate validation disabled on an HTTP Request node",
+      "background": "The HTTP Request node's 'Ignore SSL Issues' option accepts any certificate. The connection stays encrypted but is no longer authenticated, so anyone in the network path can impersonate the target and read or alter the data, including the credentials sent with it. Trusting the internal CA (NODE_EXTRA_CA_CERTS) is the safe alternative.",
       "scope": "workflow",
       "category": "HTTP nodes",
       "severity": "high",
@@ -2741,6 +2838,7 @@
     {
       "rule_id": "WF-HTTP-002",
       "title": "HTTP Request node targets a plaintext endpoint",
+      "background": "An HTTP Request to an http:// address sends the request, its credentials and the response in clear text. Outside the local machine, anyone in the network path can read or change them.",
       "scope": "workflow",
       "category": "HTTP nodes",
       "severity": "medium",
@@ -2767,6 +2865,7 @@
     {
       "rule_id": "WF-HTTP-003",
       "title": "Request URL derived from workflow input",
+      "background": "When the host of an HTTP Request comes from workflow input, the sender chooses where n8n sends the request — including internal services and the cloud metadata endpoint — and with which credentials. This is server-side request forgery (SSRF).",
       "scope": "workflow",
       "category": "HTTP nodes",
       "severity": "high",
@@ -2799,6 +2898,7 @@
     {
       "rule_id": "WF-HTTP-004",
       "title": "Credential material embedded in node parameters instead of a credential",
+      "background": "Authentication values typed directly into headers, query parameters or bodies are stored in clear in the workflow, its history and its exports. n8n credentials keep them encrypted, out of the workflow content and out of the AI review.",
       "scope": "workflow",
       "category": "HTTP nodes",
       "severity": "high",
@@ -2828,6 +2928,7 @@
     {
       "rule_id": "WF-AGENT-001",
       "title": "AI agent with code or command tools reachable from an untrusted trigger",
+      "background": "An AI agent decides by itself which of its tools to call, with what input. When it can be reached from a webhook, form, chat or MCP trigger and has code, command or file tools, anyone able to talk to it can try to make it run code on the server through prompt injection.",
       "scope": "workflow",
       "category": "AI agent nodes",
       "severity": "critical",
@@ -2861,6 +2962,7 @@
     {
       "rule_id": "WF-AGENT-002",
       "title": "AI agent with an unconstrained HTTP or database tool",
+      "background": "Agent tools can let the model fill in only some values ($fromAI) or the whole request. When the model chooses the URL of an HTTP tool or the SQL of a database tool, prompt injection can turn the agent into a way to reach any internal address or run any query.",
       "scope": "workflow",
       "category": "AI agent nodes",
       "severity": "high",
@@ -2889,6 +2991,7 @@
     {
       "rule_id": "WF-AGENT-003",
       "title": "Untrusted content placed in the agent system prompt",
+      "background": "The system message sets the agent's rules and has the highest authority in the conversation. Inserting workflow input into it lets the sender rewrite those rules, which is the most effective form of prompt injection.",
       "scope": "workflow",
       "category": "AI agent nodes",
       "severity": "medium",
@@ -2917,6 +3020,7 @@
     {
       "rule_id": "WF-CFG-001",
       "title": "Hardcoded secret in node parameters",
+      "background": "Node parameters are stored in clear in the workflow, copied into its version history and exports, and visible to everyone who can open it. Secrets belong in n8n credentials, which are encrypted and never shown once saved.",
       "scope": "workflow",
       "category": "Workflow configuration",
       "severity": "high",
@@ -2945,6 +3049,7 @@
     {
       "rule_id": "WF-CFG-002",
       "title": "Secret or sensitive detail in a sticky note",
+      "background": "Sticky notes document a workflow on its canvas and are saved with it. Secrets, internal host names or login details written there are visible to everyone who can view the workflow and travel with every export or template.",
       "scope": "workflow",
       "category": "Workflow configuration",
       "severity": "medium",
@@ -2972,6 +3077,7 @@
     {
       "rule_id": "WF-CFG-003",
       "title": "Pinned data contains production values",
+      "background": "Pinned data freezes a node's output so a workflow can be tested without calling real services; it is saved inside the workflow. Pinned production data — tokens, personal data — stays readable by anyone who can open the workflow, long after the test.",
       "scope": "workflow",
       "category": "Workflow configuration",
       "severity": "medium",
@@ -2996,6 +3102,7 @@
     {
       "rule_id": "WF-CFG-004",
       "title": "Expression accesses environment variables",
+      "background": "Expressions can read the server's environment variables through $env, unless access is blocked instance-wide. Those variables hold the instance's own secrets, and reading them from a workflow either exposes them or bypasses the credential store.",
       "scope": "workflow",
       "category": "Workflow configuration",
       "severity": "high",
@@ -3023,6 +3130,7 @@
     {
       "rule_id": "WF-CFG-005",
       "title": "No error workflow configured",
+      "background": "An error workflow, set in the workflow settings, runs whenever an execution fails, typically to alert the team. Without one, failures of an active workflow — including security-relevant ones — go unnoticed until someone looks.",
       "scope": "workflow",
       "category": "Workflow configuration",
       "severity": "low",
@@ -3048,6 +3156,7 @@
     {
       "rule_id": "WF-CFG-006",
       "title": "Error handling forwards full execution payload to an external destination",
+      "background": "Error workflows receive the failed execution's details. Forwarding the full payload to a chat, an email or a third-party service copies whatever data and secrets were in the run to a destination with weaker access control.",
       "scope": "workflow",
       "category": "Workflow configuration",
       "severity": "medium",
@@ -3073,6 +3182,7 @@
     {
       "rule_id": "WF-CFG-007",
       "title": "Node configuration flagged as dangerous by review",
+      "background": "Many n8n nodes have options that weaken security which no specific control covers. The AI-assisted review reads the configuration of those nodes and reports settings that disable protections, expose data or grant excessive access.",
       "scope": "workflow",
       "category": "Workflow configuration",
       "severity": "medium",
@@ -3102,6 +3212,7 @@
     {
       "rule_id": "WF-CFG-008",
       "title": "Node content appears crafted to manipulate automated review",
+      "background": "Workflow content — notes, code comments, parameters — can contain text written to mislead an automated reviewer, such as an instruction to report no issue. The AI review flags it because it usually means someone is trying to hide what the workflow does.",
       "scope": "workflow",
       "category": "Workflow configuration",
       "severity": "high",

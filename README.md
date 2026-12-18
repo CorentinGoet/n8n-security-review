@@ -12,7 +12,7 @@ the instance it audits, keeps the run history in SharePoint and emails the repor
 ```
 collect ──► analyze ──► report
   n8n API        deterministic rules      report.html   (self-contained, offline)
-  Azure / file   + optional AI review     findings.xlsx (Platform / Workflows sheets)
+  Azure / file   + optional AI review     findings.xlsx (overview + a sheet per scope)
   probes         + scoring                results.json
 ```
 
@@ -91,6 +91,7 @@ export AZURE_OPENAI_API_VERSION=2024-10-21
 | `--edition community\|enterprise` | Set the licence edition when auto-detection is inconclusive (the public API does not expose it). |
 | `--n8n-version X.Y.Z` | Installed version, if `/audit` cannot report it (read it from the editor's *About* dialog). |
 | `--adm-pattern REGEX` | Client-specific naming of dedicated admin accounts. The default is uppercase `ADM` anywhere in the username, or an `adm-` prefix. |
+| `--ignore IDS` | Control points to leave out, e.g. `PLT-IAM-003,PLT-IAM-004` when MFA is enforced by an external identity provider that n8n cannot see. They are neither failures nor passes, and the report lists them under *Scope & method*. |
 | `--exceptions file.json` | Accepted risks: `[{"match": {"rule_id": "...", "scope_id": "..."}, "reason": "...", "approved_by": "...", "expires_at": "2026-12-31"}]` |
 | `--ca-bundle path` | Instances behind a private CA. TLS verification is never disabled. |
 | `--no-probes` | Skip the unauthenticated HTTP probes (`/metrics`, swagger, API root, HTTP→HTTPS). |
@@ -101,7 +102,9 @@ export AZURE_OPENAI_API_VERSION=2024-10-21
 ```
 reviews/<client>-<instance>-<date>/        (owner-only permissions)
   report.html      the deliverable — self-contained, opens offline, loads nothing remote
-  findings.xlsx    two sheets, Platform and Workflows, with a status drop-down
+  findings.xlsx    Overview (open findings by severity: the platform, then each workflow),
+                   Platform, then one sheet per workflow with findings: what was found,
+                   the recommendation, the owner, a status drop-down and a comment column
   results.json     everything the report shows, machine-readable
   review.log
   collected/       raw collection — contains FULL WORKFLOW DEFINITIONS, which may hold live
@@ -110,9 +113,17 @@ reviews/<client>-<instance>-<date>/        (owner-only permissions)
 
 ## How it judges
 
-- **Controls, not findings, are scored.** Each control is weighted by severity
+- **Control points, not findings, are scored.** Each control point is weighted by severity
   (critical 10, high 5, medium 2, low 1); the score is the weighted share of *assessed*
-  controls that pass. Platform and workflows combine 50/50.
+  control points that pass. A control point counts once however many workflows it is checked
+  on: it fails as soon as it fails on the platform or on one workflow, at the worst severity
+  found. The overall score covers every control point of the catalog this way; each
+  workflow's own score covers that workflow alone.
+- **Owners.** Platform findings name the instance owner and every admin. Workflow findings
+  name the owner of the workflow's personal project, or the admin of its team project.
+- **Each finding explains its control.** The report opens every finding with how the
+  setting works and why it is checked (`background` in the catalog), then the current
+  configuration, the impact and the fix.
 - **Grade cap.** While any critical finding is open, the grade cannot exceed
   *Needs attention*. The number is shown unchanged, with the reason.
 - **Not assessed ≠ passed.** A control whose data could not be collected is excluded from
@@ -155,7 +166,7 @@ envelopes, findings, scores and AI prompts, and a byte-identical report.
 n8n API calls and the probes against the instance's own URL, the version checks (*Resolve
 version*, *GitHub release date*, *OSV advisories*), one *Build report* node, and an email to
 `recipients` with two attachments: the HTML report and the findings spreadsheet (the CLI's
-`findings.xlsx` columns, on one sheet). No Azure, no AI, no SharePoint history. It needs two credentials, *n8n API* on the
+`findings.xlsx`, sheet for sheet). No Azure, no AI, no SharePoint history. It needs two credentials, *n8n API* on the
 *List …* and *Security audit* nodes and *Microsoft Outlook OAuth2* on *Email report*, and the
 **Config** node filled in (client name, instance id, public URL, recipients). The
 environment-dependent and AI-only controls are reported as not assessed.
@@ -165,6 +176,12 @@ section, which it adds when it can reach `api.n8n.io` and the instance is behind
 network, set `n8nVersion` in **Config** (*Help → About n8n*); it takes priority, and must be
 updated after each upgrade. The version checks also need the instance to reach `api.github.com` and
 `api.osv.dev`; without them, the two version controls stay not assessed.
+
+**Leaving control points out.** List their IDs in `ignoreControls` in **Config** (both workflows),
+as a list or a string: `"ignoreControls": ["PLT-IAM-003", "PLT-IAM-004"]` for a client whose
+identity provider enforces MFA. They leave the findings, the spreadsheet and the score, and the
+report names them under *Scope & method*, with any ID that is not in the catalog (a typo excludes
+nothing). The IDs are the grey codes on each finding, e.g. `PLT-IAM-004`.
 
 **Set up**
 
@@ -209,7 +226,6 @@ Worth knowing:
   then turn *Ignore SSL Issues* off again in the HTTP Request nodes (or in `n8n/build.py`).
 - Probes run from inside the instance's network (`vantage: internal`); exposure is judged from the
   Azure ingress configuration.
-- The spreadsheet has one sheet, with the scope in a column, where the CLI writes two.
 - After changing `n8n/src/*.js`, the catalog, the policy or the report styles, rebuild the file:
   `python n8n/build.py` (a test fails while it is stale).
 

@@ -19,11 +19,18 @@ ADM_DEFAULT = r"ADM|^(?i:adm-)"
 ADM_DEFAULT_LABEL = "uppercase 'ADM' in the username, or an email local part starting with 'adm-'"
 
 
+def ignore_list(v: list[str] | str | None) -> list[str]:
+    """Rule ids to leave out, from a list or a comma/space separated string, upper-cased, deduplicated."""
+    items = v if isinstance(v, list) else re.split(r"[\s,;]+", v or "")
+    return list(dict.fromkeys(str(x).strip().upper() for x in items if str(x).strip()))
+
+
 def analyze(n8n: dict, platform_env: dict, version: dict, probes: dict, catalog: dict, policy: dict, *,
             instance_id: str, client_name: str, ai_client: "ai_mod.AzureOpenAI | None" = None,
             ai_requested: bool = True, internal_domains: list[str] | None = None,
             edition: str | None = None, vantage: str = "unspecified",
-            exceptions: list[dict] | None = None, adm_pattern: str | None = None) -> dict:
+            exceptions: list[dict] | None = None, adm_pattern: str | None = None,
+            ignore: list[str] | str | None = None) -> dict:
     # Admin-account naming differs per client. The default (uppercase ADM in the username, or
     # an adm- prefix) was one client's convention; --adm-pattern replaces it for another.
     # n8n has no username field, so the email local part stands in for it.
@@ -85,6 +92,14 @@ def analyze(n8n: dict, platform_env: dict, version: dict, probes: dict, catalog:
 
     w_results = wf.control_results(graphs, w_findings, catalog, ai_meta["enabled"], failed_nodes)
 
+    # ------------------------------------------------------------------ ignored control points
+    # The reviewer can leave out control points that do not fit the client, e.g. MFA enforced by an
+    # external identity provider, which n8n cannot see. They are neither failures nor passes.
+    skip = ignore_list(ignore)
+    titles = {c["rule_id"]: c["title"] for c in catalog["controls"]}
+    p_results, w_results = [r for r in p_results if r["rule_id"] not in skip], [r for r in w_results if r["rule_id"] not in skip]
+    p_findings, w_findings = [f for f in p_findings if f["rule_id"] not in skip], [f for f in w_findings if f["rule_id"] not in skip]
+
     # ------------------------------------------------------------------ exceptions, scoring
     findings = p_findings + w_findings
     exception_issues = scoring.apply_exceptions(findings, exceptions or [])
@@ -104,6 +119,8 @@ def analyze(n8n: dict, platform_env: dict, version: dict, probes: dict, catalog:
                  "n8n_source": (n8n.get("meta") or {}).get("source"),
                  "version": version.get("version") or {}, "advisory_summary": version.get("advisory_summary") or {},
                  "failed_endpoints": (n8n.get("meta") or {}).get("failed_endpoints") or [],
+                 "ignored": [{"rule_id": r, "title": titles[r]} for r in skip if r in titles],
+                 "ignored_unknown": [r for r in skip if r not in titles],
                  "ai": ai_meta, "redaction": {"values_redacted": len(report_redactor.tokens), "by_kind": report_redactor.counts,
                                "ai_values_redacted": len(redactor.tokens) if ai_meta["enabled"] else None}},
         "findings": findings,

@@ -291,7 +291,7 @@ def make_finding(c: dict, instance_id: str, wf_id, wf_name, node_id, node_name, 
             "severity_base": c["severity"], "severity": sev, "severity_escalated": sev != c["severity"],
             "warning_only": bool(c.get("warning_only")), "scope_type": "workflow", "scope_id": wf_id,
             "scope_name": wf_name, "node_id": node_id, "node_name": node_name, "node_type": node_type,
-            "detection": c["detection"], "impact": c["impact"], "remediation": c["remediation"],
+            "detection": c["detection"], "background": c.get("background"), "impact": c["impact"], "remediation": c["remediation"],
             "doc_url": c["doc_url"], "owasp": c.get("owasp"), **rest}
 
 

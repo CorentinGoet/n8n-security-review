@@ -731,7 +731,7 @@ def emit(C: dict, results: list[dict], catalog: dict, policy: dict, instance_id:
             "scope_type": "platform", "scope_id": "platform", "scope_name": "Platform",
             "node_id": "", "node_name": None, "node_type": None,
             "detection": c["detection"], "confidence": "high", "evidence": r["evidence"],
-            "impact": c["impact"], "remediation": c["remediation"], "doc_url": c["doc_url"],
+            "background": c.get("background"), "impact": c["impact"], "remediation": c["remediation"], "doc_url": c["doc_url"],
             "owasp": c.get("owasp"),
             "owner_email": C["platform_contacts"],
         }

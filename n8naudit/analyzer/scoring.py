@@ -39,6 +39,8 @@ def apply_exceptions(findings: list[dict], exceptions: list[dict]) -> list[dict]
 
 
 def score_scope(results: list[dict], open_findings: list[dict], policy: dict, catalog_by_id: dict) -> dict:
+    """Weighted share of control points that pass. A control point checked on several scopes (one per
+    workflow) counts once: it fails when it fails on at least one of them, at its worst severity."""
     W = policy["severity"]["weights"]
     ladder = policy["severity"]["ladder"]
     mul = policy["scoring"].get("category_multipliers") or {}
@@ -50,26 +52,30 @@ def score_scope(results: list[dict], open_findings: list[dict], policy: dict, ca
         k = (str(f["scope_id"]), f["rule_id"])
         if k not in worst or ladder.index(f["severity"]) > ladder.index(worst[k]["severity"]):
             worst[k] = f
-    num = den = 0.0
-    sl = {"pass": 0, "fail": 0, "not_assessed": 0}
+    rank = {"not_assessed": 0, "pass": 1, "fail": 2}
+    control: dict[str, tuple] = {}  # rule -> (state, severity), the worst over its scopes
     for r in results:
         c = catalog_by_id.get(r["rule_id"])
         # not_applicable is neither a pass nor a gap: a SQL control on a workflow with no
         # database node simply has nothing to check, and must not inflate "not assessed".
         if not c or c.get("warning_only") or r["status"] == "not_applicable":
             continue
-        if r["status"] == "not_assessed":
-            sl["not_assessed"] += 1
-            continue
         hit = worst.get((str(r["scope_id"]), r["rule_id"]))
-        failing = r["status"] == "fail" and hit is not None
-        w = W[hit["severity"] if failing else c["severity"]] * mul.get(c["category"], 1)
+        state = ("not_assessed" if r["status"] == "not_assessed"
+                 else "fail" if r["status"] == "fail" and hit is not None else "pass")
+        k = (rank[state], ladder.index(hit["severity"] if state == "fail" else c["severity"]))
+        prev = control.get(r["rule_id"])
+        if prev is None or k > (rank[prev[0]], ladder.index(prev[1])):
+            control[r["rule_id"]] = (state, ladder[k[1]])
+    num = den = 0.0
+    sl = {"pass": 0, "fail": 0, "not_assessed": 0}
+    for rule, (state, sev) in control.items():
+        sl[state] += 1
+        if state == "not_assessed":
+            continue
+        w = W[sev] * mul.get(catalog_by_id[rule]["category"], 1)
         den += w
-        if failing:
-            sl["fail"] += 1
-        else:
-            num += w
-            sl["pass"] += 1
+        num += w if state == "pass" else 0
     score = round(100 * num / den, 1) if den else None
     return {"score": score, **_band(score, open_findings, policy), **sl}
 
@@ -101,15 +107,10 @@ def score(platform_results: list, workflow_results: list, findings: list, graphs
     platform = score_scope(platform_results, plat_open, policy, by_id)
     workflows = score_scope(workflow_results, wf_open, policy, by_id)
 
-    comp = policy["scoring"].get("global_score_composition") or {"platform": 0.5, "workflows": 0.5}
-    if platform["score"] is not None and workflows["score"] is not None:
-        g = round(platform["score"] * comp["platform"] + workflows["score"] * comp["workflows"], 1)
-    else:
-        g = platform["score"] if platform["score"] is not None else workflows["score"]
+    # overall: every control point of the catalog once, platform and workflow ones together
+    whole = score_scope(platform_results + workflow_results, scoring, policy, by_id)
     inherit = (policy["scoring"].get("caps") or {}).get("global_inherits_from_child_scopes", True)
-    glob = {"score": g, **_band(g, scoring, policy, " on the instance", inherit), "composition": comp,
-            "pass": platform["pass"] + workflows["pass"], "fail": platform["fail"] + workflows["fail"],
-            "not_assessed": platform["not_assessed"] + workflows["not_assessed"]}
+    glob = {**whole, **_band(whole["score"], scoring, policy, " on the instance", inherit)}
 
     per_wf = []
     for g_ in graphs:

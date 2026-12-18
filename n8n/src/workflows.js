@@ -203,7 +203,7 @@ function makeFinding(c, instanceId, wfId, wfName, nodeId, nodeName, nodeType, se
           rule_id: c.rule_id, title: c.title, category: c.category, severity_base: c.severity, severity: sev,
           severity_escalated: sev !== c.severity, warning_only: !!c.warning_only, scope_type: 'workflow', scope_id: wfId,
           scope_name: wfName, node_id: nodeId, node_name: nodeName, node_type: nodeType, detection: c.detection,
-          impact: c.impact, remediation: c.remediation, doc_url: c.doc_url, owasp: get(c, 'owasp'), ...rest};
+          background: get(c, 'background'), impact: c.impact, remediation: c.remediation, doc_url: c.doc_url, owasp: get(c, 'owasp'), ...rest};
 }
 
 function toFindings(raw, catalog, policy, facts, users, instanceId) {

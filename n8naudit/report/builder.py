@@ -164,6 +164,7 @@ def finding_card(f: dict) -> str:
     <span class="muted mono">{esc(f["rule_id"])}</span></div>
     <h4>{esc(f["title"])}</h4><div class="loc">{loc}</div>
     {('<div class="flags">' + "".join(flags) + "</div>") if flags else ""}</header>
+  {('<p class="about">' + esc(f["background"]) + '</p>') if f.get("background") else ""}
   <div class="f-body">
     <div class="f-sec"><div class="f-k">Current configuration</div>{evidence_html(f.get("evidence") or {}) or '<p class="muted">See the control condition.</p>'}</div>
     <div class="f-sec"><div class="f-k">Impact</div><p>{esc(f["impact"])}</p></div>
@@ -260,6 +261,9 @@ def render(result: dict, catalog: dict) -> str:
         ("Licence edition", f"{esc(m.get('edition'))} <span class='muted'>— {esc(m.get('edition_source'))}</span>"),
         ("Platform configuration", esc(m.get("platform_source"))),
         ("Probe vantage point", esc(m.get("vantage"))),
+        ("Control points excluded", ("; ".join(f"<code>{esc(i['rule_id'])}</code> {esc(i['title'])}" for i in m.get("ignored") or [])
+                                     or "None") + (f" <span class='muted'>— not in the catalog, so nothing was excluded for: "
+                                                   f"{esc(', '.join(m['ignored_unknown']))}</span>" if m.get("ignored_unknown") else "")),
         ("AI-assisted review", ai_line),
         ("Redaction", f"{m['redaction']['values_redacted']} secret value(s) replaced in this report"
                       + (f"; {m['redaction']['ai_values_redacted']} value(s) — secrets, addresses and internal hosts — "
@@ -339,7 +343,7 @@ def render(result: dict, catalog: dict) -> str:
 <section id="workflows">
   <div class="eyebrow">03</div><h2>Workflow security</h2>
   <p class="lede">Each workflow is analysed as a graph: a node reachable from an untrusted trigger is graded higher than the same node behind a schedule.</p>
-  {score_panel('Workflow score, pooled across all workflows', s['workflows'], [f for f in scored_open if f['scope_type'] == 'workflow'])}
+  {score_panel('Workflow score: control points passing in every workflow', s['workflows'], [f for f in scored_open if f['scope_type'] == 'workflow'])}
   <div class="card"><div class="eyebrow">Ranking</div><h3 class="h3-sm">Workflows, lowest score first</h3>
     <div class="tw"><table class="tbl"><thead><tr><th>Workflow</th><th>Score</th><th>Grade</th><th>Open findings</th><th>Untrusted trigger</th></tr></thead>
     <tbody>{wf_rows or '<tr><td colspan="5" class="empty">No workflow.</td></tr>'}</tbody></table></div></div>
@@ -352,7 +356,7 @@ def render(result: dict, catalog: dict) -> str:
     {('<p class="note-sm">Endpoints that could not be read: </p><ul class="small">' + failed + '</ul>') if failed else ''}</div>
   {('<div class="card"><h3 class="h3-sm">Security advisories affecting the installed version</h3><div class="tw"><table class="tbl"><thead><tr><th>Severity</th><th>Advisory</th><th>CVE</th><th>CVSS</th><th>Summary</th><th>Fixed in</th></tr></thead><tbody>' + adv_rows + '</tbody></table></div>' + (f"<p class='note-sm'>The lowest release clearing every listed advisory is <strong>{esc(adv.get('min_safe_version'))}</strong>.</p>" if adv.get('min_safe_version') else '') + '</div>') if adv_rows else ''}
   <div class="card"><h3 class="h3-sm">How the score works</h3><div class="prose small">
-    <p>Each control is a point, weighted by the severity of what it detects (critical 10, high 5, medium 2, low 1). A control fails when it has at least one open finding in its scope; its weight then uses the finding's effective severity. The score is the weighted share of assessed controls that pass. The overall score combines platform and workflows {int(s['global']['composition']['platform'] * 100)}/{int(s['global']['composition']['workflows'] * 100)}.</p>
+    <p>The score is the share of control points that pass, weighted by the severity of what they detect (critical 10, high 5, medium 2, low 1). Each control point counts once, however many workflows it is checked on: it fails as soon as it has an open finding on the platform or on at least one workflow, and its weight then uses the worst effective severity found. The overall score applies this to every control point of the catalog; the platform and workflow scores to their own control points, and each workflow's score to that workflow alone.</p>
     <p>Controls that could not be assessed are excluded from both sides of the calculation: they neither help nor hurt the score, and they are not evidence of compliance. While a critical finding is open, the grade is capped at <em>Needs attention</em> whatever the arithmetic says.</p>
     <p>Severity is contextual in the workflows: node types able to run code, commands, SQL or file operations are graded higher when data from an untrusted trigger (webhook, form, chat, MCP, email, or an unrestricted sub-workflow call) can reach them.</p></div></div>
   {('<details class="card"><summary><h3 class="h3-sm">Control points not assessed (' + str(na_rows.count('<tr>')) + ')</h3></summary><div class="tw"><table class="tbl"><thead><tr><th>Control</th><th>Title</th><th>Scope</th><th>Reason</th></tr></thead><tbody>' + na_rows + '</tbody></table></div></details>') if na_rows else ''}
@@ -426,6 +430,7 @@ h3{font:600 22px/1.25 Poppins;color:var(--db);margin:0 0 6px}.h3-sm{font-size:17
 .f-top{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:10px}
 .finding h4{font:600 17px/1.35 Poppins;color:var(--db);margin:0 0 4px}.loc{font-size:13.5px;color:var(--ink7)}.sep{color:var(--ink4);padding:0 2px}
 .flags{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}.flag{font-size:11.5px;color:var(--vb);background:var(--v025);padding:3px 9px;border-radius:6px}
+.about{margin:0;padding:14px 22px;font-size:14px;line-height:1.55;color:var(--ink7);background:var(--ink05);border-bottom:1px solid var(--ink1)}
 .f-body{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0}
 @media(max-width:860px){.f-body{grid-template-columns:1fr}}
 .f-sec{padding:16px 22px;border-right:1px solid var(--ink1);min-width:0}.f-sec:last-child{border-right:none}
@@ -470,8 +475,10 @@ document.querySelectorAll('.filters').forEach(function(bar){
 
 
 # --------------------------------------------------------------------------- xlsx
-FINDING_HEADER = ["Vulnerability title", "Vulnerability type", "Scope", "Severity", "Rule", "Node", "Owner", "Status", "Comment"]
-FINDING_WIDTHS = [58, 30, 30, 11, 14, 28, 30, 13, 40]
+FINDING_HEADER = ["Vulnerability title", "Vulnerability type", "Scope", "Severity", "Rule", "Node", "Vulnerability details",
+                  "Recommendation", "Owner", "Status", "Comment"]
+FINDING_WIDTHS = [44, 26, 28, 11, 14, 24, 70, 70, 30, 13, 40]
+EV_HIDDEN = {"tainted", "taint_origin", "reaches_dangerous_node"}
 OVERVIEW_HEADER = ["Scope", "Critical", "High", "Medium", "Low", "Open findings", "Not scored"]
 OVERVIEW_WIDTHS = [58, 11, 11, 11, 11, 15, 13]
 
@@ -487,6 +494,32 @@ def sheet_name(name: str | None, used: set) -> str:
     return out
 
 
+def _empty(v: Any) -> bool:
+    return v is None or v == "" or v == [] or v == {}
+
+
+def _flat(v: Any) -> str:
+    if isinstance(v, bool):
+        return "yes" if v else "no"
+    if isinstance(v, dict):
+        return ", ".join(f"{k.replace('_', ' ')} {_flat(x)}" for k, x in v.items() if not _empty(x))
+    if isinstance(v, list):
+        return "; ".join(_flat(x) for x in v[:20]) + (f" (+{len(v) - 20} more)" if len(v) > 20 else "")
+    return "None" if v is None else str(v)
+
+
+def details_text(f: dict) -> str:
+    """What was found (the evidence, as text), then why it matters."""
+    ev = "\n".join(f"{k.replace('_', ' ')}: {_flat(v)}" for k, v in (f.get("evidence") or {}).items()
+                   if k not in EV_HIDDEN and not _empty(v))
+    ev = ev if len(ev) <= 3000 else ev[:3000] + "…"
+    return (f"Found:\n{ev}\n\n" if ev else "") + f"Impact: {f['impact']}"
+
+
+def recommendation_text(f: dict) -> str:
+    return f["remediation"] + (f"\n\nDocumentation: {f['doc_url']}" if f.get("doc_url") else "")
+
+
 def workbook_sheets(result: dict) -> list[dict]:
     """The spreadsheet: an overview (open findings by severity, the platform then each workflow), the
     platform findings, then one sheet per workflow with findings. "Not scored" counts the rows the
@@ -499,7 +532,7 @@ def workbook_sheets(result: dict) -> list[dict]:
 
     def rows(fs):
         return [[f["title"], f["category"], "platform" if f["scope_type"] == "platform" else f["scope_name"], f["severity"],
-                 f["rule_id"], f.get("node_name") or "", f.get("owner_email") or "",
+                 f["rule_id"], f.get("node_name") or "", details_text(f), recommendation_text(f), f.get("owner_email") or "",
                  "Accepted" if f.get("status") == "accepted" else "To do", ""]
                 for f in sorted(fs, key=lambda f: (SEV_ORDER.index(f["severity"]), f["title"]))]
 
@@ -535,14 +568,18 @@ def write_xlsx(result: dict, path: Path) -> bool:
             c.alignment = Alignment(vertical="center")
         for r in sheet["rows"]:
             ws.append(r)
+            if sheet["header"] == FINDING_HEADER:  # long texts: wrapped, every cell top-aligned
+                for c in ws[ws.max_row]:
+                    c.alignment = Alignment(vertical="top", wrap_text=True)
         for i, w in enumerate(sheet["widths"], 1):
             ws.column_dimensions[get_column_letter(i)].width = w
         last = get_column_letter(len(sheet["header"]))
         ws.freeze_panes = "A2"
         ws.auto_filter.ref = f"A1:{last}{max(ws.max_row, 2)}"
-        if sheet["header"] is FINDING_HEADER:
+        if sheet["header"] == FINDING_HEADER:
             dv = DataValidation(type="list", formula1='"To do,In progress,Done,Accepted"', allow_blank=True)
             ws.add_data_validation(dv)
-            dv.add(f"H2:H{max(ws.max_row, 2) + 200}")
+            col = get_column_letter(FINDING_HEADER.index("Status") + 1)
+            dv.add(f"{col}2:{col}{max(ws.max_row, 2) + 200}")
     wb.save(path)
     return True

@@ -208,6 +208,11 @@ def open_xlsx(data: bytes) -> dict:
     return {ws.title: [list(r) for r in ws.iter_rows(values_only=True)] for ws in wb.worksheets}
 
 
+def openpyxl_book(data: bytes):
+    import io
+    return pytest.importorskip("openpyxl").load_workbook(io.BytesIO(data))
+
+
 def js_xlsx(js, result) -> bytes:
     import base64
     return base64.b64decode(js.call("xlsxBase64", js.call("workbookSheets", result)))
@@ -241,9 +246,21 @@ def test_spreadsheet_layout_and_owners(js, inputs, catalog, policy):
         + [py["stats"]["open_total"]]
     assert overview["Nightly CRM sync"] == [0, 0, 0, 0, 0, 0]
     # owners: the instance owner and every admin on platform findings, the workflow owner on workflow findings
-    assert {r[6] for r in book["Platform"][1:]} == {"alice.martin@client.example, ADM-bob@client.example"}
-    assert {r[6] for r in book[vuln[:31]][1:]} == {"alice.martin@client.example"}
-    assert {r[6] for r in book[bot][1:]} == {"ADM-bob@client.example"}
+    owner = book["Platform"][0].index("Owner")
+    assert {r[owner] for r in book["Platform"][1:]} == {"alice.martin@client.example, ADM-bob@client.example"}
+    assert {r[owner] for r in book[vuln[:31]][1:]} == {"alice.martin@client.example"}
+    assert {r[owner] for r in book[bot][1:]} == {"ADM-bob@client.example"}
+    # long texts wrap, and Status offers its list, on every findings sheet (not on the overview)
+    wb = openpyxl_book(js_xlsx(js, py))
+    for ws in wb.worksheets[1:]:
+        assert ws["G2"].alignment.wrap_text and ws["G2"].alignment.vertical == "top"
+        assert [(dv.formula1, str(dv.sqref).split(":")[0]) for dv in ws.data_validations.dataValidation] == \
+            [('"To do,In progress,Done,Accepted"', "J2")]
+    assert not wb["Overview"].data_validations.dataValidation
+    # what was found and how to fix it, per finding
+    details, fix = book["Platform"][0].index("Vulnerability details"), book["Platform"][0].index("Recommendation")
+    assert all("Impact: " in r[details] and r[fix] for s in list(book)[1:] for r in book[s][1:])
+    assert any(r[details].startswith("Found:\n") for r in book["Platform"][1:])
 
 
 def test_sheet_names_are_valid_and_unique(js):
@@ -307,12 +324,12 @@ def only_tls_findings(w) -> set:
     return {("WF-HTTP-001", n["name"]) for n in http}
 
 
-def run_mvp(mvp, inputs, n8n_version=""):
+def run_mvp(mvp, inputs, n8n_version="", **cfg):
     """Run the MVP's Code nodes in order; HTTP nodes answer from the mock services."""
     ctx = py_mini_racer.MiniRacer()
     code = {n["name"]: n["parameters"].get("jsCode") for n in mvp["nodes"]}
     data = {"Config": [{**build.MVP_CONFIG, "instanceUrl": inputs["url"], "clientName": "Client Example SA",
-                        "n8nVersion": n8n_version}],
+                        "n8nVersion": n8n_version, **cfg}],
             "Security audit": [inputs["audit"]],
             **{name: inputs["lists"][k] for k, name in LISTS.items()},
             **{name: [inputs["probes"][k]] for k, name in PROBES.items()}}
@@ -336,7 +353,9 @@ def run_mvp(mvp, inputs, n8n_version=""):
 def test_mvp_simulated_run_matches_the_cli(mvp, inputs, catalog, policy, tmp_path):
     data = run_mvp(mvp, inputs)
     out = data["Build report"][0]
-    py = analyze(copy.deepcopy(inputs["py"]["n8n"]), azure.empty(), inputs["py"]["version"], inputs["py"]["probes"], catalog,
+    v = inputs["py"]["version"]  # the MVP has no Azure export, so no container image
+    no_image = {**v, "version": {**v["version"], "container_image": None, "image_pinned": False}}
+    py = analyze(copy.deepcopy(inputs["py"]["n8n"]), azure.empty(), no_image, inputs["py"]["probes"], catalog,
                  policy, instance_id="prod", client_name="Client Example SA", ai_requested=False, vantage="internal")
     assert out["score"] == py["scores"]["global"]["score"]
     for rule in ("PLT-VER-001", "PLT-VER-002"):  # the version checks are assessed, as in the CLI
@@ -354,6 +373,35 @@ def test_mvp_simulated_run_matches_the_cli(mvp, inputs, catalog, policy, tmp_pat
     assert open_xlsx(base64.b64decode(out["xlsx"])) == open_xlsx((tmp_path / "cli.xlsx").read_bytes())
     assert "findings spreadsheet is attached" in out["email"]["html"]
     assert not [s for s in ("ghp_FAKE", "AKIAFAKE", "xoxb-FAKE") if s in json.dumps(out)]
+
+
+def test_ignored_control_points_leave_the_review(mvp, inputs, catalog, policy, tmp_path):
+    # e.g. MFA enforced by the client's identity provider, which n8n cannot see; given as in the Config node
+    ignore = "plt-iam-003, PLT-IAM-004 ;WF-EXP-001 NOT-A-RULE"
+    out = run_mvp(mvp, inputs, ignoreControls=ignore)["Build report"][0]
+    v = inputs["py"]["version"]
+    py = analyze(copy.deepcopy(inputs["py"]["n8n"]), azure.empty(), {**v, "version": {**v["version"], "container_image": None, "image_pinned": False}},
+                 inputs["py"]["probes"], catalog, policy, instance_id="prod", client_name="Client Example SA", ai_requested=False,
+                 vantage="internal", ignore=ignore)
+    gone = {"PLT-IAM-003", "PLT-IAM-004", "WF-EXP-001"}
+    assert not [f for f in py["findings"] if f["rule_id"] in gone]
+    assert not [r for r in py["control_results"] if r["rule_id"] in gone]
+    assert [i["rule_id"] for i in py["meta"]["ignored"]] == ["PLT-IAM-003", "PLT-IAM-004", "WF-EXP-001"]
+    assert py["meta"]["ignored_unknown"] == ["NOT-A-RULE"]
+    assert out["score"] == py["scores"]["global"]["score"]
+    assert builder.write_xlsx(py, tmp_path / "cli.xlsx")
+    assert open_xlsx(base64.b64decode(out["xlsx"])) == open_xlsx((tmp_path / "cli.xlsx").read_bytes())
+    assert '<span class="muted mono">WF-EXP-001</span>' not in out["html"]
+    assert "<code>PLT-IAM-003</code>" in out["html"] and "nothing was excluded for: NOT-A-RULE" in out["html"]
+    # the same run without the list still reports them
+    full = run_mvp(mvp, inputs)["Build report"][0]
+    for rule in ("PLT-IAM-004", "WF-EXP-001"):  # failing without the list
+        assert f'<span class="muted mono">{rule}</span>' in full["html"]
+    assert "<td class='mono'>PLT-IAM-003</td>" in full["html"]  # not assessed without Azure: listed as such
+    assert "<td class='mono'>PLT-IAM-003</td>" not in out["html"]
+    assert "<th>Control points excluded</th><td>None" in full["html"] and full["score"] != out["score"]
+    # a list works as well as a string
+    assert run_mvp(mvp, inputs, ignoreControls=["PLT-IAM-003", "PLT-IAM-004", "WF-EXP-001", "NOT-A-RULE"])["Build report"][0]["score"] == out["score"]
 
 
 def test_mvp_emails_the_report_and_the_spreadsheet(mvp):
@@ -541,7 +589,7 @@ def test_simulated_run_keeps_history_and_applies_exceptions(workflow, inputs):
     assert render["historyOk"] and "since 2026-09-14" in render["html"]
     f = next(f for f in out["Score"][0]["result"]["findings"] if f["rule_id"] == "PLT-NET-005")
     assert f["status"] == "accepted"
-    assert any(r[4] == "PLT-NET-005" and r[7] == "Accepted" for r in open_xlsx(base64.b64decode(render["xlsx"]))["Platform"])
+    assert any(r[4] == "PLT-NET-005" and r[9] == "Accepted" for r in open_xlsx(base64.b64decode(render["xlsx"]))["Platform"])
 
 
 def test_failed_ai_calls_leave_controls_not_assessed(workflow, inputs):

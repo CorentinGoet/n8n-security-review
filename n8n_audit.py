@@ -101,7 +101,8 @@ def do_analyze(a: argparse.Namespace, out: Path) -> dict:
                      ai_client=ai_client, ai_requested=not a.no_ai, internal_domains=domains,
                      edition=None if a.edition == "auto" else a.edition,
                      vantage=a.vantage or meta.get("vantage") or "unspecified",
-                     exceptions=load_json(a.exceptions) if a.exceptions else [], adm_pattern=a.adm_pattern)
+                     exceptions=load_json(a.exceptions) if a.exceptions else [], adm_pattern=a.adm_pattern,
+                     ignore=a.ignore)
     write_json(out / "results.json", result)
     return result
 
@@ -175,6 +176,8 @@ def parser() -> argparse.ArgumentParser:
         sp.add_argument("--internal-domains", help="comma-separated domains to redact, e.g. corp.fr,client.local")
         sp.add_argument("--edition", choices=["auto", "community", "enterprise"], default="auto")
         sp.add_argument("--exceptions", help="JSON list of accepted risks")
+        sp.add_argument("--ignore", help="control points to leave out of the review, e.g. PLT-IAM-003,PLT-IAM-004 "
+                                         "(MFA enforced by an external identity provider)")
         sp.add_argument("--adm-pattern", help="regex on the email local part identifying dedicated admin "
                                               "accounts (default: uppercase ADM anywhere, or an adm- prefix)")
 

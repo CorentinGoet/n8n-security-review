@@ -44,17 +44,26 @@ function scoreScope(results, openFindings, policy, catalogById) {
     const k = pyStr(f.scope_id) + '\u0000' + f.rule_id;
     if (!(k in worst) || ladder.indexOf(f.severity) > ladder.indexOf(worst[k].severity)) worst[k] = f;
   }
-  let num = 0, den = 0;
-  const sl = {pass: 0, fail: 0, not_assessed: 0};
+  // A control point checked on several scopes (one per workflow) counts once: it fails when it fails
+  // on at least one of them, at its worst severity.
+  const rank = {not_assessed: 0, pass: 1, fail: 2}, control = new Map();
   for (const r of results) {
     const c = catalogById[r.rule_id];
     if (!c || c.warning_only || r.status === 'not_applicable') continue;
-    if (r.status === 'not_assessed') { sl.not_assessed += 1; continue; }
     const hit = worst[pyStr(r.scope_id) + '\u0000' + r.rule_id];
-    const failing = r.status === 'fail' && hit !== undefined;
-    const w = W[failing ? hit.severity : c.severity] * (mul[c.category] ?? 1);
+    const state = r.status === 'not_assessed' ? 'not_assessed' : r.status === 'fail' && hit !== undefined ? 'fail' : 'pass';
+    const sev = state === 'fail' ? hit.severity : c.severity, prev = control.get(r.rule_id);
+    if (!prev || rank[state] > rank[prev[0]] || (rank[state] === rank[prev[0]] && ladder.indexOf(sev) > ladder.indexOf(prev[1])))
+      control.set(r.rule_id, [state, sev]);
+  }
+  let num = 0, den = 0;
+  const sl = {pass: 0, fail: 0, not_assessed: 0};
+  for (const [rule, [state, sev]] of control) {
+    sl[state] += 1;
+    if (state === 'not_assessed') continue;
+    const w = W[sev] * (mul[catalogById[rule].category] ?? 1);
     den += w;
-    if (failing) sl.fail += 1; else { num += w; sl.pass += 1; }
+    if (state === 'pass') num += w;
   }
   const score = den ? pyRound(100 * num / den, 1) : null;
   return {score, ...band(score, openFindings, policy), ...sl};
@@ -65,12 +74,10 @@ function score(platformResults, workflowResults, findings, graphs, catalog, poli
   const scoring = findings.filter((f) => (f.status ?? 'open') === 'open' && !f.warning_only && !f.informational);
   const platOpen = scoring.filter((f) => f.scope_type === 'platform'), wfOpen = scoring.filter((f) => f.scope_type === 'workflow');
   const platform = scoreScope(platformResults, platOpen, policy, byId), workflows = scoreScope(workflowResults, wfOpen, policy, byId);
-  const comp = or(policy.scoring.global_score_composition, {platform: 0.5, workflows: 0.5});
-  const g = platform.score !== null && workflows.score !== null ? pyRound(platform.score * comp.platform + workflows.score * comp.workflows, 1)
-    : platform.score !== null ? platform.score : workflows.score;
+  // overall: every control point of the catalog once, platform and workflow ones together
+  const whole = scoreScope([...platformResults, ...workflowResults], scoring, policy, byId);
   const inherit = get(or(policy.scoring.caps, {}), 'global_inherits_from_child_scopes', true);
-  const glob = {score: g, ...band(g, scoring, policy, ' on the instance', inherit), composition: comp,
-                pass: platform.pass + workflows.pass, fail: platform.fail + workflows.fail, not_assessed: platform.not_assessed + workflows.not_assessed};
+  const glob = {...whole, ...band(whole.score, scoring, policy, ' on the instance', inherit)};
   const count = (list, sv) => list.filter((f) => f.severity === sv).length;
   let perWf = graphs.map((w) => {
     const op = wfOpen.filter((f) => f.scope_id === w.id), allf = findings.filter((f) => f.scope_id === w.id);
@@ -303,6 +310,12 @@ function stage1(n8n, platformEnv, version, probes, catalog, policy, o) {
 }
 
 /** From the AI answers to the scored result (without the executive summary text). */
+/** Rule ids to leave out, from a list or a comma/space separated string, upper-cased, deduplicated. */
+function ignoreList(v) {
+  const items = Array.isArray(v) ? v : String(v || '').split(/[\s,;]+/);
+  return [...new Set(items.map((x) => String(x).trim().toUpperCase()).filter(Boolean))];
+}
+
 function stage2(s1, responses, n8n, version, catalog, policy, o) {
   const ai = {...s1.ai};
   let wFindings = s1.wFindings;
@@ -313,10 +326,14 @@ function stage2(s1, responses, n8n, version, catalog, policy, o) {
     for (const r of out.reviews) if (r.review_status !== 'ok') (failedNodes[r.workflow_id] ||= []).push(r.node_name);
     wFindings = mergeReviews(wFindings, out.reviews, catalog, policy, s1.facts, s1.ownersByWf, o.instanceId);
   }
-  const wResults = controlResults(s1.graphs, wFindings, catalog, ai.enabled, failedNodes);
-  const findings = [...s1.pFindings, ...wFindings];
+  // Control points the reviewer left out (e.g. MFA enforced by an external identity provider): neither failures nor passes.
+  const skip = ignoreList(o.ignore), keep = (x) => !skip.includes(x.rule_id);
+  const titles = Object.fromEntries(catalog.controls.map((c) => [c.rule_id, c.title]));
+  const pResults = s1.pResults.filter(keep), wResults = controlResults(s1.graphs, wFindings, catalog, ai.enabled, failedNodes).filter(keep);
+  wFindings = wFindings.filter(keep);
+  const findings = [...s1.pFindings.filter(keep), ...wFindings];
   const exceptionIssues = applyExceptions(findings, o.exceptions || []);
-  const scored = score(s1.pResults, wResults, findings, s1.graphs, catalog, policy);
+  const scored = score(pResults, wResults, findings, s1.graphs, catalog, policy);
   // Secrets are redacted before evidence reaches the report; accounts and hosts stay, the client needs them.
   const rr = new Redactor([], false, false);
   for (const f of findings) f.evidence = rr.tree(f.evidence || {});
@@ -326,12 +343,13 @@ function stage2(s1, responses, n8n, version, catalog, policy, o) {
            policy_version: get(policy, 'policy_version'), edition: s1.ctx.edition, edition_source: s1.ctx.edition_source,
            platform_source: s1.ctx.platform_source, vantage: o.vantage, n8n_source: get(nmeta, 'source'),
            version: or(version.version, {}), advisory_summary: or(version.advisory_summary, {}), failed_endpoints: or(nmeta.failed_endpoints, []),
+           ignored: skip.filter((r) => r in titles).map((r) => ({rule_id: r, title: titles[r]})), ignored_unknown: skip.filter((r) => !(r in titles)),
            ai, redaction: {values_redacted: rr.tokens.size, by_kind: rr.counts, ai_values_redacted: ai.enabled ? s1.aiValuesRedacted : null}},
-    findings, control_results: [...s1.pResults, ...wResults], exception_issues: exceptionIssues, ...scored,
+    findings, control_results: [...pResults, ...wResults], exception_issues: exceptionIssues, ...scored,
   };
   result.stats.version_installed = get(or(version.version, {}), 'installed');
   result.advisories = or(version.advisories, []);
-  result.not_assessed = [...s1.pResults, ...wResults].filter((r) => r.status === 'not_assessed')
+  result.not_assessed = [...pResults, ...wResults].filter((r) => r.status === 'not_assessed')
     .map((r) => ({rule_id: r.rule_id, scope_id: r.scope_id, reason: get(or(r.evidence, {}), 'reason')}));
   result.exec_summary = {text: null, source: null, facts: summaryFacts(result, o.clientName)};
   return result;

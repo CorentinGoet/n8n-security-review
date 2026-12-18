@@ -44,14 +44,9 @@
       "accepted",
       "gone"
     ],
-    "workflow_aggregation": "pooled",
+    "workflow_aggregation": "per_control",
     "workflow_aggregation_options": {
-      "pooled": "Sum control weights across all workflows. A workflow with 30 applicable controls influences the aggregate more than one with 5. Recommended.",
-      "mean_of_scores": "Average the per-workflow scores. Gives every workflow equal weight regardless of size, so a trivial workflow can mask a complex one."
-    },
-    "global_score_composition": {
-      "platform": 0.5,
-      "workflows": 0.5
+      "per_control": "Each control point counts once, whatever the number of workflows it is checked on: it fails when it fails on at least one workflow (or on the platform), at its worst severity. The overall score applies the same rule to every control point of the catalog."
     },
     "category_multipliers": {
       "Authentication & access control": 1.0,

@@ -37,14 +37,30 @@ def test_report_sections(result, catalog):
     assert "AI review disabled" in html or "disabled with --no-ai" in html
 
 
-def test_spreadsheet(result, tmp_path):
+def test_each_finding_opens_with_what_the_control_checks(result, catalog):
+    html = builder.render(result, catalog)
+    for rule in ("PLT-NET-005", "WF-EXP-001"):
+        about = next(c["background"] for c in catalog["controls"] if c["rule_id"] == rule)
+        assert f'<p class="about">{builder.esc(about)}</p>' in html
+
+
+def test_every_control_explains_its_setting(catalog):
+    assert all(len(c.get("background") or "") > 80 for c in catalog["controls"])
+
+
+def test_spreadsheet(result, tmp_path, catalog):
+    CATALOG_BY_ID = {c["rule_id"]: c for c in catalog["controls"]}
     openpyxl = pytest.importorskip("openpyxl")
     assert builder.write_xlsx(result, tmp_path / "f.xlsx")
     wb = openpyxl.load_workbook(tmp_path / "f.xlsx")
-    assert wb.sheetnames == ["Platform", "Workflows"]
-    plat = [r for r in wb["Platform"].iter_rows(min_row=2, values_only=True)]
-    assert any(r[4] == "PLT-NET-005" and r[6] == "owner@x" and r[7] == "To do" for r in plat)
-    wf = [r for r in wb["Workflows"].iter_rows(min_row=2, values_only=True)]
+    assert wb.sheetnames[:2] == ["Overview", "Platform"]
+    head, *plat = [r for r in wb["Platform"].iter_rows(values_only=True)]
+    col = {h: i for i, h in enumerate(head)}
+    row = next(r for r in plat if r[col["Rule"]] == "PLT-NET-005")
+    assert row[col["Owner"]] == "owner@x" and row[col["Status"]] == "To do"
+    assert row[col["Vulnerability details"]].endswith("Impact: " + CATALOG_BY_ID["PLT-NET-005"]["impact"])
+    assert row[col["Recommendation"]].startswith(CATALOG_BY_ID["PLT-NET-005"]["remediation"])
+    wf = [r for ws in wb.worksheets[2:] for r in ws.iter_rows(min_row=2, values_only=True)]
     assert any(r[4] == "WF-EXP-001" and r[2] == f"Flow {XSS}" for r in wf)
 
 
