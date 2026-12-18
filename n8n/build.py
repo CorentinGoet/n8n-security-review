@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Build the importable n8n workflows: n8n/n8n-security-review.json (weekly, full) and
-n8n/n8n-security-review-mvp.json (manual run, the instance's own data only).
+n8n/n8n-security-review-mvp.json (manual run: the instance's own data and the version checks).
 
 The analysis runs in Code nodes whose source is n8n/src/*.js. The control catalog, the scoring
 policy, the fonts, the logo and the report stylesheet are embedded from the Python package, so the
@@ -40,11 +40,23 @@ def report_source() -> str:
 CFG = "$('Config').first().json"
 ONE = "const one = (name) => $(name).first().json;\nconst cfg = one('Config');\n"
 
-RESOLVE = ONE + """const audit = one('Security audit');
-const arm = armStatus(one('ARM main app'));
+def resolve_entry(with_arm: bool) -> str:
+    """Installed version: Config.n8nVersion, else the /audit report, else (Azure only) the image tag."""
+    image = ("const arm = armStatus(one('ARM main app'));\n"
+             "const image = arm.app ? containerImage({azure: {main: readApp(arm.app, 'main')}}) : null;\n"
+             if with_arm else "const image = null;\n")
+    return ONE + """const audit = one('Security audit');
 const report = audit.error === undefined && audit.statusCode < 400 ? audit.body : null;
-const image = arm.app ? containerImage({azure: {main: readApp(arm.app, 'main')}}) : null;
-return [{json: {...resolveVersion(report, image, cfg.n8nVersion || null), auditReport: report}}];
+""" + image + """return [{json: {...resolveVersion(report, image, cfg.n8nVersion || null), auditReport: report}}];
+"""
+
+
+# The version envelope from the Resolve version, GitHub release date and OSV advisories nodes.
+VERSION = """const ok = (r) => r && r.error === undefined && r.statusCode === 200 && isObj(r.body);
+const v = one('Resolve version'), gh = one('GitHub release date'), osv = one('OSV advisories');
+const installedDate = v.installed && ok(gh) ? (gh.body.published_at || null) : null;
+const osvOk = !!v.installed && ok(osv);
+const version = versionEnvelope(v, installedDate, osvOk, osvOk ? (osv.body.vulns || []) : [], v.auditReport);
 """
 
 # The instance's own data: API listings and unauthenticated probes. Needs `catalog` and `policy`.
@@ -63,8 +75,7 @@ const probes = probesFrom(cfg.instanceUrl, {metrics: one('Probe /metrics'), swag
   apiRoot: one('Probe API'), plain: one('Probe plain HTTP'), root: one('Probe HTTPS root')}, cfg.vantage || 'internal');
 """ % {"pages": EXEC_PAGES}
 
-ANALYZE = ONE + "const {catalog, policy} = one('Catalog & policy');\n" + COLLECT + """
-const ok =(r) => r && r.error === undefined && r.statusCode === 200 && isObj(r.body);
+ANALYZE = ONE + "const {catalog, policy} = one('Catalog & policy');\n" + COLLECT + VERSION + """
 // Azure is skipped when it is not set up: no subscription in Config, or no credential on the ARM nodes.
 // Set up but unreadable (e.g. no Reader role) stops the run: 42 controls would silently go unassessed.
 let platform = emptyPlatform();
@@ -73,11 +84,6 @@ if (cfg.azure && cfg.azure.subscriptionId && !main.skip) {
   if (main.error) throw new Error(`Azure: could not read container app '${cfg.azure.mainApp}' (${main.error}). The Azure credential needs Reader on the container app.`);
   platform = azureEnvelope(main.app, cfg.azure.workerApp ? worker.app || null : null, 'ARM (live, n8n credential)');
 }
-
-const v = one('Resolve version'), gh = one('GitHub release date'), osv = one('OSV advisories');
-const installedDate = v.installed && ok(gh) ? (gh.body.published_at || null) : null;
-const osvOk = !!v.installed && ok(osv);
-const version = versionEnvelope(v, installedDate, osvOk, osvOk ? (osv.body.vulns || []) : [], v.auditReport);
 
 const s1 = stage1(n8n, platform, version, probes, catalog, policy, {
   instanceId: cfg.instanceId, admPattern: cfg.admPattern || null, edition: cfg.edition === 'auto' ? null : cfg.edition,
@@ -88,11 +94,8 @@ return [{json: {state, queue: queue.map((q) => ({...q, system: q.system + REVIEW
                 aiEnabled: s1.ai.enabled && queue.length > 0}}];
 """
 
-# MVP: the instance's own data only (no Azure, no AI, no advisory feeds, no history), in one node.
-MVP_REPORT = ONE + "const catalog = CATALOG, policy = POLICY;\n" + COLLECT + """
-const audit = one('Security audit');
-const auditReport = audit.error === undefined && audit.statusCode < 400 ? audit.body : null;
-const version = versionEnvelope(resolveVersion(auditReport, null, cfg.n8nVersion || null), null, false, [], auditReport);
+# MVP: the instance's own data and the version checks (no Azure, no AI, no history), in one node.
+MVP_REPORT = ONE + "const catalog = CATALOG, policy = POLICY;\n" + COLLECT + VERSION + """
 const o = {instanceId: cfg.instanceId, clientName: cfg.clientName, admPattern: cfg.admPattern || null,
            edition: cfg.edition === 'auto' ? null : cfg.edition, vantage: cfg.vantage || 'internal',
            internalDomains: [], aiRequested: false, aiConfigured: false, exceptions: []};
@@ -306,8 +309,19 @@ def reset():
     ai_edges.clear()
 
 
+def version_checks(x, with_arm: bool) -> list:
+    """The installed version, its release date (GitHub) and the advisories that affect it (OSV)."""
+    installed = "$('Resolve version').first().json.installed"
+    return [
+        code("Resolve version", engine_source() + "\n" + resolve_entry(with_arm), (next(x), 0)),
+        http("GitHub release date", (next(x), 0), "=https://api.github.com/repos/n8n-io/n8n/releases/tags/n8n@{{ " + installed + " }}"),
+        http("OSV advisories", (next(x), 0), "https://api.osv.dev/v1/query", method="POST",
+             body="={{ JSON.stringify({version: " + installed + ", package: {name: 'n8n', ecosystem: 'npm'}}) }}"),
+    ]
+
+
 def build_mvp() -> dict:
-    """Manual run, the instance's own data only, report emailed. No Azure, AI, advisory feeds or history."""
+    """Manual run, the instance's own data and the version checks, report emailed. No Azure, AI or history."""
     reset()
     catalog, policy = load_catalog(), load_policy()
     x = iter(range(0, 10**6, 220))
@@ -315,6 +329,7 @@ def build_mvp() -> dict:
           config_node(MVP_CONFIG, (next(x), 0)),
           *instance_api(x, policy["thresholds"]),
           *instance_probes(x),
+          *version_checks(x, with_arm=False),
           code("Build report", engine_source() + "\n" + report_source() + "\n"
                + f"const CATALOG = {embed(catalog)}, POLICY = {embed(policy)};\n" + MVP_REPORT, (next(x), 0)),
           report_file((next(x), 0)),
@@ -349,11 +364,7 @@ def build() -> dict:
         sharepoint("Download exceptions", (next(x), 0), "download"),
         node("Read exceptions", "n8n-nodes-base.extractFromFile", 1.1, {"operation": "text", "destinationKey": "text", "options": {}},
              (next(x), 0), onError="continueRegularOutput", alwaysOutputData=True),
-        code("Resolve version", engine + "\n" + RESOLVE, (next(x), 0)),
-        http("GitHub release date", (next(x), 0),
-             "=https://api.github.com/repos/n8n-io/n8n/releases/tags/n8n@{{ $('Resolve version').first().json.installed }}"),
-        http("OSV advisories", (next(x), 0), "https://api.osv.dev/v1/query", method="POST",
-             body="={{ JSON.stringify({version: $('Resolve version').first().json.installed, package: {name: 'n8n', ecosystem: 'npm'}}) }}"),
+        *version_checks(x, with_arm=True),
         code("Analyze", engine + "\n" + ANALYZE, (next(x), 0)),
     ]
     chain(*collect)

@@ -216,8 +216,9 @@ def test_mvp_is_one_manual_chain_on_the_instance_alone(mvp, catalog, policy):
     calls = json.dumps([n for n in mvp["nodes"] if n["type"] != "n8n-nodes-base.code"]).lower()  # what the nodes reach
     assert {n["type"] for n in mvp["nodes"]} == {"n8n-nodes-base.manualTrigger", "n8n-nodes-base.set", "n8n-nodes-base.httpRequest",
                                                "n8n-nodes-base.code", "n8n-nodes-base.convertToFile", "n8n-nodes-base.microsoftOutlook"}
-    for absent in ("management.azure.com", "sharepoint", "openai", "api.github.com", "osv.dev"):
+    for absent in ("management.azure.com", "sharepoint", "openai"):
         assert absent not in calls, absent
+    assert names[-6:-3] == ["Resolve version", "GitHub release date", "OSV advisories"]  # the version checks
     assert mvp["settings"]["saveDataSuccessExecution"] == "none"
     assert self_audit(mvp, catalog, policy) == only_tls_findings(mvp)
 
@@ -242,22 +243,38 @@ def only_tls_findings(w) -> set:
     return {("WF-HTTP-001", n["name"]) for n in http}
 
 
-def test_mvp_simulated_run_matches_the_cli(mvp, inputs, catalog, policy):
+def run_mvp(mvp, inputs, n8n_version=""):
+    """Run the MVP's Code nodes in order; HTTP nodes answer from the mock services."""
     ctx = py_mini_racer.MiniRacer()
-    data = {"Config": [{**build.MVP_CONFIG, "instanceUrl": inputs["url"], "clientName": "Client Example SA"}],
+    code = {n["name"]: n["parameters"].get("jsCode") for n in mvp["nodes"]}
+    data = {"Config": [{**build.MVP_CONFIG, "instanceUrl": inputs["url"], "clientName": "Client Example SA",
+                        "n8nVersion": n8n_version}],
             "Security audit": [inputs["audit"]],
             **{name: inputs["lists"][k] for k, name in LISTS.items()},
             **{name: [inputs["probes"][k]] for k, name in PROBES.items()}}
-    ctx.eval(f"var __d = {json.dumps(data)};")
-    ctx.eval(STUB)
-    code = next(n for n in mvp["nodes"] if n["name"] == "Build report")["parameters"]["jsCode"]
-    out = json.loads(ctx.eval("JSON.stringify((function(){\n" + code + "\n})())"))[0]["json"]
 
-    py_version = {"version": {"installed": nc.resolve_version(inputs["audit"]["body"])["installed"], "age_days": None},
-                  "advisory_summary": {"count": 0}, "advisories": [], "coverage": {"advisories": "none"}}
-    py = analyze(copy.deepcopy(inputs["py"]["n8n"]), azure.empty(), py_version, inputs["py"]["probes"], catalog, policy,
-                 instance_id="prod", client_name="Client Example SA", ai_requested=False, vantage="internal")
+    def run(name):
+        ctx.eval(f"var __d = {json.dumps(data)};")
+        ctx.eval(STUB)
+        data[name] = [i["json"] for i in json.loads(ctx.eval("JSON.stringify((function(){\n" + code[name] + "\n})())"))]
+
+    run("Resolve version")
+    installed, s = data["Resolve version"][0]["installed"], inputs["sess"]
+    data["GitHub release date"] = [n8n_response(s.get(f"{inputs['up']}/repos/n8n-io/n8n/releases/tags/n8n@{installed}"))]
+    data["OSV advisories"] = [n8n_response(s.post(f"{inputs['up']}/v1/query", json={"version": installed}))]
+    run("Build report")
+    return data
+
+
+def test_mvp_simulated_run_matches_the_cli(mvp, inputs, catalog, policy):
+    data = run_mvp(mvp, inputs)
+    out = data["Build report"][0]
+    py = analyze(copy.deepcopy(inputs["py"]["n8n"]), azure.empty(), inputs["py"]["version"], inputs["py"]["probes"], catalog,
+                 policy, instance_id="prod", client_name="Client Example SA", ai_requested=False, vantage="internal")
     assert out["score"] == py["scores"]["global"]["score"]
+    for rule in ("PLT-VER-001", "PLT-VER-002"):  # the version checks are assessed, as in the CLI
+        assert next(r for r in py["control_results"] if r["rule_id"] == rule)["status"] == "fail"
+        assert f"<span class=\"muted mono\">{rule}</span>" in out["html"]
     assert f"{py['scores']['global']['score']:g}/100" in out["html"]
     for f in py["findings"]:  # every CLI finding appears in the report
         assert f["rule_id"] in out["html"]
@@ -266,6 +283,12 @@ def test_mvp_simulated_run_matches_the_cli(mvp, inputs, catalog, policy):
     assert out["email"]["subject"].startswith("n8n security review — Client Example SA (prod)")
     assert out["fileName"].startswith("n8n-security-review-prod-") and out["fileName"].endswith(".html")
     assert not [s for s in ("ghp_FAKE", "AKIAFAKE", "xoxb-FAKE") if s in json.dumps(out)]
+
+
+def test_mvp_version_from_config_comes_first(mvp, inputs):
+    # the audit report says 2.10.0; the version typed in Config wins
+    assert run_mvp(mvp, inputs, n8n_version="2.35.3")["Resolve version"][0]["installed"] == "2.35.3"
+    assert run_mvp(mvp, inputs)["Resolve version"][0]["source"] == "audit:explicit_field"
 
 
 def convert_to_file(node: dict, item: dict) -> bytes:

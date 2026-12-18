@@ -152,12 +152,18 @@ The analysis runs in Code nodes built from `n8n/src/*.js`, a port of the Python 
 envelopes, findings, scores and AI prompts, and a byte-identical report.
 
 **MVP.** `n8n/n8n-security-review-mvp.json` is the smallest useful version: a manual trigger, the
-n8n API calls and the probes against the instance's own URL, one *Build report* node, and the
-report emailed to `recipients`. No Azure, no AI, no GitHub or OSV lookup, no SharePoint history.
-It needs two credentials, *n8n API* on the *List …* and *Security audit* nodes and *Microsoft
-Outlook OAuth2* on *Email report*, and the **Config** node filled in (client name, instance id,
-public URL, recipients). The environment-dependent controls, the version controls and the
-AI-only controls are reported as not assessed.
+n8n API calls and the probes against the instance's own URL, the version checks (*Resolve
+version*, *GitHub release date*, *OSV advisories*), one *Build report* node, and the report emailed
+to `recipients`. No Azure, no AI, no SharePoint history. It needs two credentials, *n8n API* on the
+*List …* and *Security audit* nodes and *Microsoft Outlook OAuth2* on *Email report*, and the
+**Config** node filled in (client name, instance id, public URL, recipients). The
+environment-dependent and AI-only controls are reported as not assessed.
+
+**The installed version.** n8n only reports its version in the `/audit` *Outdated instance*
+section, which it adds when it can reach `api.n8n.io` and the instance is behind. On an internal
+network, set `n8nVersion` in **Config** (*Help → About n8n*); it takes priority, and must be
+updated after each upgrade. The version checks also need the instance to reach `api.github.com` and
+`api.osv.dev`; without them, the two version controls stay not assessed.
 
 **Set up**
 
