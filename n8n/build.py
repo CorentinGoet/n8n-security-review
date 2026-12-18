@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Build the importable n8n workflow: n8n/n8n-security-review.json.
+"""Build the importable n8n workflows: n8n/n8n-security-review.json (weekly, full) and
+n8n/n8n-security-review-mvp.json (manual run, the instance's own data only).
 
 The analysis runs in Code nodes whose source is n8n/src/*.js. The control catalog, the scoring
 policy, the fonts, the logo and the report stylesheet are embedded from the Python package, so the
@@ -21,6 +22,7 @@ from n8naudit.report import builder  # noqa: E402
 
 SRC = HERE / "src"
 OUT = HERE / "n8n-security-review.json"
+OUT_MVP = HERE / "n8n-security-review-mvp.json"
 EXEC_PAGES = 20  # the CLI's --max-execution-pages default
 
 
@@ -45,8 +47,8 @@ const image = arm.app ? containerImage({azure: {main: readApp(arm.app, 'main')}}
 return [{json: {...resolveVersion(report, image, cfg.n8nVersion || null), auditReport: report}}];
 """
 
-ANALYZE = ONE + """const {catalog, policy} = one('Catalog & policy');
-const th = policy.thresholds;
+# The instance's own data: API listings and unauthenticated probes. Needs `catalog` and `policy`.
+COLLECT = """const th = policy.thresholds;
 const win = th.workflow_health_window_days.value, abandon = th.workflow_abandonment_days.value;
 const horizon = Date.now() - Math.max(win, abandon) * 86400000;
 const olderThanHorizon = (page) => { const s = page.map((e) => parseTs(e.startedAt)).filter((t) => t !== null); return s.length > 0 && Math.min(...s) < horizon; };
@@ -57,8 +59,12 @@ const n8n = collectInventory({
   variables: listResult(pages('List variables')), packages: listResult(pages('List community packages')),
   executions: listResult(pages('List executions'), %(pages)d, olderThanHorizon),
 }, cfg.instanceUrl, win, abandon);
+const probes = probesFrom(cfg.instanceUrl, {metrics: one('Probe /metrics'), swagger: one('Probe Swagger UI'),
+  apiRoot: one('Probe API'), plain: one('Probe plain HTTP'), root: one('Probe HTTPS root')}, cfg.vantage || 'internal');
+""" % {"pages": EXEC_PAGES}
 
-const ok = (r) => r && r.error === undefined && r.statusCode === 200 && isObj(r.body);
+ANALYZE = ONE + "const {catalog, policy} = one('Catalog & policy');\n" + COLLECT + """
+const ok =(r) => r && r.error === undefined && r.statusCode === 200 && isObj(r.body);
 // Azure is skipped when it is not set up: no subscription in Config, or no credential on the ARM nodes.
 // Set up but unreadable (e.g. no Reader role) stops the run: 42 controls would silently go unassessed.
 let platform = emptyPlatform();
@@ -73,8 +79,6 @@ const installedDate = v.installed && ok(gh) ? (gh.body.published_at || null) : n
 const osvOk = !!v.installed && ok(osv);
 const version = versionEnvelope(v, installedDate, osvOk, osvOk ? (osv.body.vulns || []) : [], v.auditReport);
 
-const probes = probesFrom(cfg.instanceUrl, {metrics: one('Probe /metrics'), swagger: one('Probe Swagger UI'),
-  apiRoot: one('Probe API'), plain: one('Probe plain HTTP'), root: one('Probe HTTPS root')}, cfg.vantage || 'internal');
 const s1 = stage1(n8n, platform, version, probes, catalog, policy, {
   instanceId: cfg.instanceId, admPattern: cfg.admPattern || null, edition: cfg.edition === 'auto' ? null : cfg.edition,
   vantage: cfg.vantage || 'internal', internalDomains: cfg.internalDomains || [], aiRequested: !!cfg.ai.enabled,
@@ -82,7 +86,24 @@ const s1 = stage1(n8n, platform, version, probes, catalog, policy, {
 const {queue, ...state} = s1;
 return [{json: {state, queue: queue.map((q) => ({...q, system: q.system + REVIEW_FORMAT})), n8nMeta: n8n.meta, version,
                 aiEnabled: s1.ai.enabled && queue.length > 0}}];
-""" % {"pages": EXEC_PAGES}
+"""
+
+# MVP: the instance's own data only (no Azure, no AI, no advisory feeds, no history), in one node.
+MVP_REPORT = ONE + "const catalog = CATALOG, policy = POLICY;\n" + COLLECT + """
+const audit = one('Security audit');
+const auditReport = audit.error === undefined && audit.statusCode < 400 ? audit.body : null;
+const version = versionEnvelope(resolveVersion(auditReport, null, cfg.n8nVersion || null), null, false, [], auditReport);
+const o = {instanceId: cfg.instanceId, clientName: cfg.clientName, admPattern: cfg.admPattern || null,
+           edition: cfg.edition === 'auto' ? null : cfg.edition, vantage: cfg.vantage || 'internal',
+           internalDomains: [], aiRequested: false, aiConfigured: false, exceptions: []};
+const result = stage2(stage1(n8n, emptyPlatform(), version, probes, catalog, policy, o), [], n8n, version, catalog, policy, o);
+result.meta.ai.reason = 'not part of this workflow';
+result.exec_summary.text = templateSummary(result.exec_summary.facts);
+result.exec_summary.source = 'template';
+const date = result.meta.generated_at.slice(0, 10);
+return [{json: {html: render(result, catalog), fileName: `n8n-security-review-${cfg.instanceId}-${date}.html`,
+                email: email(result, null), score: result.scores.global.score}}];
+"""
 
 SCORE = ONE + """const {catalog, policy} = one('Catalog & policy');
 const a = one('Analyze');
@@ -206,27 +227,16 @@ def sharepoint(name, pos, operation, **params):
                 **({"onError": "continueRegularOutput", "alwaysOutputData": True, "executeOnce": True} if operation == "download" else {}))
 
 
-def build() -> dict:
-    nodes.clear()
-    edges.clear()
-    ai_edges.clear()
-    catalog, policy = load_catalog(), load_policy()
-    engine, report = engine_source(), report_source()
-    th = policy["thresholds"]
-    horizon_days = max(th["workflow_health_window_days"]["value"], th["workflow_abandonment_days"]["value"])
-    n8n_api = {"authentication": "predefinedCredentialType", "nodeCredentialType": "n8nApi"}
-    arm = {"authentication": "genericCredentialType", "genericAuthType": "oAuth2Api"}
-    api = "={{ " + CFG + ".instanceUrl.replace(/\\/+$/, '') }}/api/v1"
-    arm_url = ("=https://management.azure.com/subscriptions/{{ " + CFG + ".azure.subscriptionId }}/resourceGroups/{{ "
-               + CFG + ".azure.resourceGroup }}/providers/Microsoft.App/containerApps/")
-    site = "={{ " + CFG + ".instanceUrl.replace(/\\/+$/, '') }}"
+def config_node(config, pos):
+    return node("Config", "n8n-nodes-base.set", 3.4, {"mode": "raw", "jsonOutput": json.dumps(config, indent=2), "options": {}}, pos)
 
-    x = iter(range(0, 10**6, 220))
-    collect = [
-        node("Every Monday 06:00", "n8n-nodes-base.scheduleTrigger", 1.2,
-             {"rule": {"interval": [{"field": "weeks", "weeksInterval": 1, "triggerAtDay": [1], "triggerAtHour": 6}]}}, (next(x), 0)),
-        node("Config", "n8n-nodes-base.set", 3.4, {"mode": "raw", "jsonOutput": json.dumps(CONFIG, indent=2), "options": {}}, (next(x), 0)),
-        code("Catalog & policy", f"return [{{json: {{catalog: {embed(catalog)}, policy: {embed(policy)}}}}}];", (next(x), 0)),
+
+def instance_api(x, th) -> list:
+    """The n8n public API calls, on the instance under review."""
+    n8n_api = {"authentication": "predefinedCredentialType", "nodeCredentialType": "n8nApi"}
+    api = "={{ " + CFG + ".instanceUrl.replace(/\\/+$/, '') }}/api/v1"
+    horizon_days = max(th["workflow_health_window_days"]["value"], th["workflow_abandonment_days"]["value"])
+    return [
         http("List users", (next(x), 0), api + "/users", auth=n8n_api, query={"limit": "250", "includeRole": "true"}, paginate=50, tolerant=False),
         http("List workflows", (next(x), 0), api + "/workflows", auth=n8n_api, query={"limit": "250", "excludePinnedData": "false"}, paginate=50, tolerant=False),
         http("List projects", (next(x), 0), api + "/projects", auth=n8n_api, query={"limit": "250"}, paginate=50),
@@ -239,16 +249,96 @@ def build() -> dict:
         http("Security audit", (next(x), 0), api + "/audit", method="POST", auth=n8n_api, timeout=90000,
              body=json.dumps({"additionalOptions": {"categories": ["instance", "credentials", "database", "nodes", "filesystem"],
                                                     "daysAbandonedWorkflow": th["workflow_abandonment_days"]["value"]}})),
-        http("ARM main app", (next(x), 0), arm_url + "{{ " + CFG + ".azure.mainApp }}", auth=arm,
-             query={"api-version": "={{ " + CFG + ".azure.apiVersion }}"}),
-        http("ARM worker app", (next(x), 0), arm_url + "{{ " + CFG + ".azure.workerApp || '-' }}", auth=arm,
-             query={"api-version": "={{ " + CFG + ".azure.apiVersion }}"}),
+    ]
+
+
+def instance_probes(x) -> list:
+    """Unauthenticated requests to the instance's own URL."""
+    site = "={{ " + CFG + ".instanceUrl.replace(/\\/+$/, '') }}"
+    return [
         http("Probe /metrics", (next(x), 0), site + "/metrics", text=True, redirects=False, timeout=15000),
         http("Probe Swagger UI", (next(x), 0), site + "/api/v1/docs/", text=True, redirects=False, timeout=15000),
         http("Probe API", (next(x), 0), site + "/api/v1/workflows", text=True, redirects=False, timeout=15000),
         http("Probe plain HTTP", (next(x), 0), "={{ " + CFG + ".instanceUrl.replace(/\\/+$/, '').replace(/^https:/i, 'http:') }}/",
              text=True, redirects=False, timeout=15000),
         http("Probe HTTPS root", (next(x), 0), site + "/", text=True, redirects=False, timeout=15000),
+    ]
+
+
+def report_file(pos):
+    return node("Report file", "n8n-nodes-base.convertToFile", 1.1, {"operation": "toBinary", "sourceProperty": "html",
+                "options": {"dataIsBase64": False, "fileName": "={{ $json.fileName }}", "mimeType": "text/html"}}, pos)
+
+
+def email_report(source, pos):
+    """Outlook email to Config.recipients, with the report file attached; subject and body from `source`."""
+    return node("Email report", "n8n-nodes-base.microsoftOutlook", 2, {
+        "resource": "message", "operation": "send", "toRecipients": "={{ " + CFG + ".recipients }}",
+        "subject": "={{ $('" + source + "').first().json.email.subject }}", "bodyContent": "={{ $('" + source + "').first().json.email.html }}",
+        "additionalFields": {"bodyContentType": "html", "attachments": {"attachments": [{"binaryPropertyName": "data"}]}}}, pos)
+
+
+def workflow(name) -> dict:
+    connections: dict = {}
+    for a, b, out in edges:
+        outs = connections.setdefault(a, {"main": []})["main"]
+        while len(outs) <= out:
+            outs.append([])
+        outs[out].append({"node": b, "type": "main", "index": 0})
+    for model, root in ai_edges:
+        connections[model] = {"ai_languageModel": [[{"node": root, "type": "ai_languageModel", "index": 0}]]}
+    return {
+        "name": name, "nodes": list(nodes), "connections": connections,
+        # Execution data would hold every workflow definition and variable of the instance, secrets included.
+        "settings": {"executionOrder": "v1", "saveDataSuccessExecution": "none", "saveDataErrorExecution": "none",
+                     "saveManualExecutions": False, "saveExecutionProgress": False, "callerPolicy": "workflowsFromSameOwner"},
+        "pinData": {}, "active": False, "meta": {"templateCredsSetupCompleted": False},
+    }
+
+
+def reset():
+    nodes.clear()
+    edges.clear()
+    ai_edges.clear()
+
+
+def build_mvp() -> dict:
+    """Manual run, the instance's own data only, report emailed. No Azure, AI, advisory feeds or history."""
+    reset()
+    catalog, policy = load_catalog(), load_policy()
+    x = iter(range(0, 10**6, 220))
+    chain(node("Run the review", "n8n-nodes-base.manualTrigger", 1, {}, (next(x), 0)),
+          config_node(MVP_CONFIG, (next(x), 0)),
+          *instance_api(x, policy["thresholds"]),
+          *instance_probes(x),
+          code("Build report", engine_source() + "\n" + report_source() + "\n"
+               + f"const CATALOG = {embed(catalog)}, POLICY = {embed(policy)};\n" + MVP_REPORT, (next(x), 0)),
+          report_file((next(x), 0)),
+          email_report("Build report", (next(x), 0)))
+    return workflow("n8n security review (MVP)")
+
+
+def build() -> dict:
+    reset()
+    catalog, policy = load_catalog(), load_policy()
+    engine, report = engine_source(), report_source()
+    th = policy["thresholds"]
+    arm = {"authentication": "genericCredentialType", "genericAuthType": "oAuth2Api"}
+    arm_url = ("=https://management.azure.com/subscriptions/{{ " + CFG + ".azure.subscriptionId }}/resourceGroups/{{ "
+               + CFG + ".azure.resourceGroup }}/providers/Microsoft.App/containerApps/")
+
+    x = iter(range(0, 10**6, 220))
+    collect = [
+        node("Every Monday 06:00", "n8n-nodes-base.scheduleTrigger", 1.2,
+             {"rule": {"interval": [{"field": "weeks", "weeksInterval": 1, "triggerAtDay": [1], "triggerAtHour": 6}]}}, (next(x), 0)),
+        config_node(CONFIG, (next(x), 0)),
+        code("Catalog & policy", f"return [{{json: {{catalog: {embed(catalog)}, policy: {embed(policy)}}}}}];", (next(x), 0)),
+        *instance_api(x, th),
+        http("ARM main app", (next(x), 0), arm_url + "{{ " + CFG + ".azure.mainApp }}", auth=arm,
+             query={"api-version": "={{ " + CFG + ".azure.apiVersion }}"}),
+        http("ARM worker app", (next(x), 0), arm_url + "{{ " + CFG + ".azure.workerApp || '-' }}", auth=arm,
+             query={"api-version": "={{ " + CFG + ".azure.apiVersion }}"}),
+        *instance_probes(x),
         sharepoint("Download history", (next(x), 0), "download"),
         node("Read history", "n8n-nodes-base.extractFromFile", 1.1, {"operation": "text", "destinationKey": "text", "options": {}},
              (next(x), 0), onError="continueRegularOutput", alwaysOutputData=True),
@@ -279,13 +369,9 @@ def build() -> dict:
     chain("AI summary", "Render")
 
     # outputs: the report (SharePoint + email), the findings spreadsheet, the history
-    node("Report file", "n8n-nodes-base.convertToFile", 1.1, {"operation": "toBinary", "sourceProperty": "html",
-         "options": {"dataIsBase64": False, "fileName": "={{ $json.fileName }}", "mimeType": "text/html"}}, (rx + 220, -200))
+    report_file((rx + 220, -200))
     sharepoint("Upload report", (rx + 440, -300), "upload", fileName="={{ $('Render').first().json.fileName }}", fileContents="data")
-    node("Email report", "n8n-nodes-base.microsoftOutlook", 2, {
-        "resource": "message", "operation": "send", "toRecipients": "={{ " + CFG + ".recipients }}",
-        "subject": "={{ $('Render').first().json.email.subject }}", "bodyContent": "={{ $('Render').first().json.email.html }}",
-        "additionalFields": {"bodyContentType": "html", "attachments": {"attachments": [{"binaryPropertyName": "data"}]}}}, (rx + 440, -120))
+    email_report("Render", (rx + 440, -120))
     node("One row per finding", "n8n-nodes-base.splitOut", 1, {"fieldToSplitOut": "rows", "options": {}}, (rx + 220, 40))
     node("Findings spreadsheet", "n8n-nodes-base.convertToFile", 1.1, {"operation": "xlsx", "options": {
         "fileName": "={{ $('Render').first().json.xlsxName }}", "sheetName": "Findings", "headerRow": True}}, (rx + 440, 40))
@@ -298,22 +384,7 @@ def build() -> dict:
     chain("Report file", "Email report")
     chain("Render", "One row per finding", "Findings spreadsheet", "Upload findings")
     chain("Render", "History readable?", "History file", "Upload history")
-
-    connections: dict = {}
-    for a, b, out in edges:
-        outs = connections.setdefault(a, {"main": []})["main"]
-        while len(outs) <= out:
-            outs.append([])
-        outs[out].append({"node": b, "type": "main", "index": 0})
-    for model, root in ai_edges:
-        connections[model] = {"ai_languageModel": [[{"node": root, "type": "ai_languageModel", "index": 0}]]}
-    return {
-        "name": "n8n security review (weekly)", "nodes": nodes, "connections": connections,
-        # Execution data would hold every workflow definition and variable of the instance, secrets included.
-        "settings": {"executionOrder": "v1", "saveDataSuccessExecution": "none", "saveDataErrorExecution": "none",
-                     "saveManualExecutions": False, "saveExecutionProgress": False, "callerPolicy": "workflowsFromSameOwner"},
-        "pinData": {}, "active": False, "meta": {"templateCredsSetupCompleted": False},
-    }
+    return workflow("n8n security review (weekly)")
 
 
 CONFIG = {
@@ -325,6 +396,11 @@ CONFIG = {
 }
 
 
+MVP_CONFIG = {"clientName": "Client SA", "instanceId": "prod", "instanceUrl": "https://n8n.client.example",
+              "recipients": "secops@client.example", "edition": "auto", "admPattern": "", "n8nVersion": ""}
+
+
 if __name__ == "__main__":
-    OUT.write_text(json.dumps(build(), indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"wrote {OUT.relative_to(HERE.parent)} ({OUT.stat().st_size // 1024} KB, {len(nodes)} nodes)")
+    for out, make in ((OUT, build), (OUT_MVP, build_mvp)):
+        out.write_text(json.dumps(make(), indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(f"wrote {out.relative_to(HERE.parent)} ({out.stat().st_size // 1024} KB, {len(nodes)} nodes)")

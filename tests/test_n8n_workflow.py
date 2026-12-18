@@ -198,6 +198,63 @@ def test_trend_history_and_email(js, inputs, catalog, policy):
     assert len(rows) == len([f for f in res["findings"] if f["status"] in ("open", "accepted")])
 
 
+# --------------------------------------------------------------------------- the MVP workflow
+@pytest.fixture(scope="module")
+def mvp():
+    return json.loads(build.OUT_MVP.read_text(encoding="utf-8"))
+
+
+def test_mvp_file_is_up_to_date(mvp):
+    assert mvp == json.loads(json.dumps(build.build_mvp())), "run: python n8n/build.py"
+
+
+def test_mvp_is_one_manual_chain_on_the_instance_alone(mvp, catalog, policy):
+    names = [n["name"] for n in mvp["nodes"]]
+    assert mvp["nodes"][0]["type"] == "n8n-nodes-base.manualTrigger"
+    assert all(mvp["connections"][a]["main"] == [[{"node": b, "type": "main", "index": 0}]] for a, b in zip(names, names[1:]))
+    assert names[-2:] == ["Report file", "Email report"]
+    calls = json.dumps([n for n in mvp["nodes"] if n["type"] != "n8n-nodes-base.code"]).lower()  # what the nodes reach
+    assert {n["type"] for n in mvp["nodes"]} == {"n8n-nodes-base.manualTrigger", "n8n-nodes-base.set", "n8n-nodes-base.httpRequest",
+                                               "n8n-nodes-base.code", "n8n-nodes-base.convertToFile", "n8n-nodes-base.microsoftOutlook"}
+    for absent in ("management.azure.com", "sharepoint", "openai", "api.github.com", "osv.dev"):
+        assert absent not in calls, absent
+    assert mvp["settings"]["saveDataSuccessExecution"] == "none"
+    raw, _ = wf_rules().evaluate(wf_rules().build_graphs([{**mvp, "id": "mvp", "active": True}]), catalog, policy,
+                                 {"protocol": "https"}, {"exec_stats": "none"})
+    assert all(f["warning_only"] for f in wf_rules().to_findings(raw, catalog, policy, {}, {}, "i"))
+
+
+def wf_rules():
+    from n8naudit.analyzer import workflows
+    return workflows
+
+
+def test_mvp_simulated_run_matches_the_cli(mvp, inputs, catalog, policy):
+    ctx = py_mini_racer.MiniRacer()
+    data = {"Config": [{**build.MVP_CONFIG, "instanceUrl": inputs["url"], "clientName": "Client Example SA"}],
+            "Security audit": [inputs["audit"]],
+            **{name: inputs["lists"][k] for k, name in LISTS.items()},
+            **{name: [inputs["probes"][k]] for k, name in PROBES.items()}}
+    ctx.eval(f"var __d = {json.dumps(data)};")
+    ctx.eval(STUB)
+    code = next(n for n in mvp["nodes"] if n["name"] == "Build report")["parameters"]["jsCode"]
+    out = json.loads(ctx.eval("JSON.stringify((function(){\n" + code + "\n})())"))[0]["json"]
+
+    py_version = {"version": {"installed": nc.resolve_version(inputs["audit"]["body"])["installed"], "age_days": None},
+                  "advisory_summary": {"count": 0}, "advisories": [], "coverage": {"advisories": "none"}}
+    py = analyze(copy.deepcopy(inputs["py"]["n8n"]), azure.empty(), py_version, inputs["py"]["probes"], catalog, policy,
+                 instance_id="prod", client_name="Client Example SA", ai_requested=False, vantage="internal")
+    assert out["score"] == py["scores"]["global"]["score"]
+    assert f"{py['scores']['global']['score']:g}/100" in out["html"]
+    for f in py["findings"]:  # every CLI finding appears in the report
+        assert f["rule_id"] in out["html"]
+    assert "Not run — not part of this workflow" in out["html"]
+    assert "Evolution across runs" not in out["html"] and "SharePoint" not in out["email"]["html"]
+    assert out["email"]["subject"].startswith("n8n security review — Client Example SA (prod)")
+    assert out["fileName"].startswith("n8n-security-review-prod-") and out["fileName"].endswith(".html")
+    assert not [s for s in ("ghp_FAKE", "AKIAFAKE", "xoxb-FAKE") if s in json.dumps(out)]
+
+
 # --------------------------------------------------------------------------- the workflow file
 @pytest.fixture(scope="module")
 def workflow():

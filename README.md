@@ -151,6 +151,14 @@ The analysis runs in Code nodes built from `n8n/src/*.js`, a port of the Python 
 `tests/test_n8n_workflow.py` holds the two editions to the same result on identical input: same
 envelopes, findings, scores and AI prompts, and a byte-identical report.
 
+**MVP.** `n8n/n8n-security-review-mvp.json` is the smallest useful version: a manual trigger, the
+n8n API calls and the probes against the instance's own URL, one *Build report* node, and the
+report emailed to `recipients`. No Azure, no AI, no GitHub or OSV lookup, no SharePoint history.
+It needs two credentials, *n8n API* on the *List …* and *Security audit* nodes and *Microsoft
+Outlook OAuth2* on *Email report*, and the **Config** node filled in (client name, instance id,
+public URL, recipients). The environment-dependent controls, the version controls and the
+AI-only controls are reported as not assessed.
+
 **Set up**
 
 1. Import `n8n/n8n-security-review.json` (*Workflows → Import from file*).
